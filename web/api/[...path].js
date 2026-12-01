@@ -1,11 +1,13 @@
 import pg from 'pg';
+import { filterEnrollmentRecords, mergeEnrollmentRecords } from './enrollment-recovery.js';
 
 const { Pool } = pg;
 const OLD_API = 'https://crescer-gestao-escolar.davi-gonzaga1.chatgpt.site';
 const PUBLIC_ORIGIN = 'https://crescer-escola-web.vercel.app';
 const OFFICIAL_SCHOOL_YEARS = [2026, 2027, 2028, 2029];
 const OFFICIAL_GRADES = ['Infantil 3', 'Infantil 4', 'Infantil 5', '1º Ano', '2º Ano', '3º Ano', '4º Ano', '5º Ano', '6º Ano', '7º Ano'];
-const MANAGER_ROLES = new Set(['Administrador', 'Coordenação', 'Gestão Escolar']);
+const MANAGER_ROLES = new Set(['Administrador', 'Coordenação', 'Gestão Escolar', 'Financeiro']);
+const ENROLLMENT_ROLES = new Set(['Administrador', 'Coordenação', 'Gestão Escolar', 'Financeiro']);
 const PEDAGOGICAL_ROLES = new Set(['Administrador', 'Coordenação', 'Gestão Escolar', 'Professor']);
 const MANAGER_ONLY_ROUTES = [
   /^\/api\/indicators(?:\?|$)/,
@@ -171,6 +173,16 @@ export async function ensureSchema() {
       updated_at BIGINT NOT NULL,
       UNIQUE(student_id, school_year)
     );
+    CREATE TABLE IF NOT EXISTS crescer_enrollment_snapshots (
+      upstream_id BIGINT PRIMARY KEY,
+      student_key TEXT NOT NULL,
+      school_year INTEGER,
+      payload JSONB NOT NULL,
+      detail_payload JSONB,
+      synced_at BIGINT NOT NULL
+    );
+    ALTER TABLE crescer_enrollment_snapshots ADD COLUMN IF NOT EXISTS detail_payload JSONB;
+    CREATE INDEX IF NOT EXISTS crescer_enrollment_snapshots_student_idx ON crescer_enrollment_snapshots (student_key,school_year);
   `).catch(error => { schemaPromise = null; throw error; });
   await schemaPromise;
   return db;
@@ -745,7 +757,7 @@ async function handleStudents(req, res, path) {
 
 async function handleAnnualEnrollments(req, res, path) {
   if (req.method !== 'GET') return null;
-  const user = await requireUser(req, MANAGER_ROLES), db = await ensureSchema(), context = await academicContext(req);
+  const user = await requireUser(req, ENROLLMENT_ROLES), db = await ensureSchema(), context = await academicContext(req);
   await syncUpstreamStudents(req, db);
   const match = path.match(/^\/api\/enrollments\/(\d+)$/);
   const baseSql = `SELECT e.*,s.registration,s.name AS student_name,s.birth_date,s.guardian_name,s.guardian_phone,s.enrollment_notes AS notes,m.class_id
@@ -757,19 +769,43 @@ async function handleAnnualEnrollments(req, res, path) {
     const enrollment = { ...row, id: Number(row.id), student_id: Number(row.student_id), membership_id: Number(row.membership_id), class_id: Number(row.class_id), code: `MAT-${row.school_year}-${row.student_id}`, grade_id: null, grade_name_snapshot: klass?.grade_level || klass?.name || 'Série vinculada', class_name_snapshot: klass?.name || 'Turma vinculada', enrollment_fee_cents: 0, books_total_cents: 0, uniforms_total_cents: 0, uniform_regular_total_cents: 0, uniform_physical_total_cents: 0, initial_total_cents: 0, monthly_fee_cents: 0, include_first_monthly: 0, created_by_name: 'Gestão Escolar' };
     return json(res, 200, { enrollment, items: [], history: [] });
   }
+  if (match) {
+    const upstreamDetail = await upstream(req, path, { method: 'GET', copyQuery: false });
+    if (upstreamDetail.status === 200 && upstreamDetail.data.enrollment) {
+      const enrollment = upstreamDetail.data.enrollment, upstreamId = Number(match[1]);
+      const studentKey = String(Number(enrollment.student_id) || enrollment.registration || `matricula-${upstreamId}`);
+      await db.query(`INSERT INTO crescer_enrollment_snapshots (upstream_id,student_key,school_year,payload,detail_payload,synced_at) VALUES ($1,$2,$3,$4::jsonb,$5::jsonb,$6)
+        ON CONFLICT (upstream_id) DO UPDATE SET student_key=EXCLUDED.student_key,school_year=EXCLUDED.school_year,payload=EXCLUDED.payload,detail_payload=EXCLUDED.detail_payload,synced_at=EXCLUDED.synced_at`, [upstreamId, studentKey, Number(enrollment.school_year) || null, JSON.stringify(enrollment), JSON.stringify(upstreamDetail.data), Date.now()]);
+      return json(res, 200, upstreamDetail.data);
+    }
+    const backup = await db.query('SELECT detail_payload FROM crescer_enrollment_snapshots WHERE upstream_id=$1', [Number(match[1])]);
+    if (backup.rows[0]?.detail_payload) return json(res, 200, { ...backup.rows[0].detail_payload, recovered_from_backup: true });
+    return json(res, upstreamDetail.status, upstreamDetail.data);
+  }
   if (path !== '/api/enrollments') return null;
-  const old = await upstream(req, path, { method: 'GET' });
-  if (old.status >= 400 && old.status !== 404) return json(res, old.status, old.data);
+  const old = await upstream(req, path, { method: 'GET', copyQuery: false });
+  if (old.status === 401 || old.status === 403) return json(res, old.status, old.data);
+  const upstreamRows = old.status === 200 && Array.isArray(old.data.enrollments) ? old.data.enrollments : [];
+  if (upstreamRows.length) {
+    const now = Date.now();
+    for (const row of upstreamRows) {
+      const upstreamId = Number(row.id);
+      if (!upstreamId) continue;
+      const studentKey = String(Number(row.student_id) || row.registration || `matricula-${upstreamId}`);
+      await db.query(`INSERT INTO crescer_enrollment_snapshots (upstream_id,student_key,school_year,payload,synced_at) VALUES ($1,$2,$3,$4::jsonb,$5)
+        ON CONFLICT (upstream_id) DO UPDATE SET student_key=EXCLUDED.student_key,school_year=EXCLUDED.school_year,payload=EXCLUDED.payload,synced_at=EXCLUDED.synced_at`, [upstreamId, studentKey, Number(row.school_year) || null, JSON.stringify(row), now]);
+    }
+  }
+  const snapshotResult = await db.query('SELECT payload FROM crescer_enrollment_snapshots ORDER BY school_year DESC,upstream_id DESC');
+  const snapshotRows = snapshotResult.rows.map(row => row.payload).filter(Boolean);
+  if (old.status >= 400 && old.status !== 404 && !snapshotRows.length) return json(res, old.status, old.data);
   const values = [], where = ["s.status <> 'inactive'"];
-  const year = Number(req.query.school_year), classId = Number(req.query.class_id), search = String(req.query.search || '').trim();
-  if (year) { values.push(year); where.push(`e.school_year=$${values.length}`); }
-  if (classId) { values.push(classId); where.push(`e.class_id=$${values.length}`); }
-  if (search) { values.push(`%${search}%`); where.push(`(s.name ILIKE $${values.length} OR s.registration ILIKE $${values.length} OR COALESCE(s.guardian_name,'') ILIKE $${values.length})`); }
   const result = await db.query(`${baseSql} WHERE ${where.join(' AND ')} ORDER BY e.school_year DESC,s.name`, values);
   const local = result.rows.map(row => { const klass = context.classes.find(item => Number(item.id) === Number(row.class_id)); return { ...row, id: Number(row.id), student_id: Number(row.student_id), class_id: Number(row.class_id), code: `MAT-${row.school_year}-${row.student_id}`, grade_name_snapshot: klass?.grade_level || klass?.name || 'Série vinculada', class_name_snapshot: klass?.name || 'Turma vinculada', enrollment_fee_cents: 0, books_total_cents: 0, uniforms_total_cents: 0, uniform_regular_total_cents: 0, uniform_physical_total_cents: 0, initial_total_cents: 0, monthly_fee_cents: 0, include_first_monthly: 0, created_by_name: user.name }; });
-  const upstreamRows = old.status === 200 ? old.data.enrollments || [] : [];
-  const localKeys = new Set(local.map(item => `${item.registration}:${item.school_year}`));
-  return json(res, 200, { enrollments: [...local, ...upstreamRows.filter(item => !localKeys.has(`${item.registration}:${item.school_year}`))] });
+  const preservedRows = mergeEnrollmentRecords(upstreamRows, snapshotRows);
+  const enrollments = filterEnrollmentRecords(mergeEnrollmentRecords(preservedRows, local), req.query)
+    .sort((a, b) => String(b.enrollment_date || '').localeCompare(String(a.enrollment_date || '')) || Number(b.created_at || 0) - Number(a.created_at || 0));
+  return json(res, 200, { enrollments, recovered_from_backup: snapshotRows.length > 0 && (old.status !== 200 || upstreamRows.length < snapshotRows.length) });
 }
 
 async function handleSummary(req, res, path) {

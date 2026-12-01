@@ -5,6 +5,7 @@
   "scripts": {
     "build": "node scripts/build.mjs",
     "validate": "node scripts/validate.mjs",
-    "test:integration": "node scripts/test-progressions.mjs"
+    "test:integration": "node scripts/test-progressions.mjs",
+    "test:recovery": "node scripts/test-enrollment-recovery.mjs"
   }
 }
