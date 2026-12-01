@@ -1353,7 +1353,7 @@ async function handleApi(request, env, path) {
     const auth = await requireManager(request, db); if (auth.error) return auth.error;
     const params = new URL(request.url).searchParams;
     const from = String(params.get("from") || ""); const to = String(params.get("to") || "");
-    const requestedClassId = Number(params.get("class_id") || 0); const requestedSubjectId = Number(params.get("subject_id") || 0); const requestedYear = Number(params.get("school_year") || 0);
+    const requestedClassId = Number(params.get("class_id") || 0); const requestedSubjectId = Number(params.get("subject_id") || 0); const requestedYear = Number(params.get("school_year") || 0); const requestedStudentId = Number(params.get("student_id") || 0);
     if ((from && !/^\d{4}-\d{2}-\d{2}$/.test(from)) || (to && !/^\d{4}-\d{2}-\d{2}$/.test(to)) || (from && to && from > to)) return json({ error: "O período informado é inválido." }, 400);
     const assignment = null;
     const classId = assignment ? Number(assignment.class_id) : requestedClassId;
@@ -1365,14 +1365,16 @@ async function handleApi(request, env, path) {
     if (classId) { where.push("a.class_id = ?"); bindings.push(classId); }
     if (subjectId) { where.push("a.subject_id = ?"); bindings.push(subjectId); }
     if (schoolYear) { where.push("a.school_year = ?"); bindings.push(schoolYear); }
+    if (requestedStudentId) { where.push("a.student_id = ?"); bindings.push(requestedStudentId); }
     const filterSql = where.length ? `WHERE ${where.join(" AND ")}` : "";
     const prepared = sql => db.prepare(sql).bind(...bindings);
-    const [distributionResult, classResult, riskResult, studentResult, trendResult, filterClassResult, filterSubjectResult, filterYearResult] = await db.batch([
+    const [distributionResult, classResult, riskResult, studentResult, trendResult, attendanceDetailResult, filterClassResult, filterSubjectResult, filterYearResult] = await db.batch([
       prepared(`SELECT a.status, COUNT(*) AS total FROM attendance_records a ${filterSql} GROUP BY a.status`),
       prepared(`SELECT c.id, c.name, c.school_year, COUNT(DISTINCT a.student_id) AS student_count, COUNT(a.id) AS record_count, SUM(CASE WHEN a.status IN ('present','late') THEN 1 ELSE 0 END) AS attended, SUM(CASE WHEN a.status = 'absent' THEN 1 ELSE 0 END) AS absences FROM attendance_records a JOIN classes c ON c.id = a.class_id ${filterSql} GROUP BY c.id, c.name, c.school_year ORDER BY CAST(SUM(CASE WHEN a.status IN ('present','late') THEN 1 ELSE 0 END) AS REAL) / COUNT(a.id) DESC, c.name`),
       prepared(`SELECT s.id, s.name, c.name AS class_name, c.school_year, COALESCE(sub.name, 'Geral da turma') AS subject_name, COUNT(a.id) AS record_count, SUM(CASE WHEN a.status IN ('present','late') THEN 1 ELSE 0 END) AS attended, SUM(CASE WHEN a.status = 'absent' THEN 1 ELSE 0 END) AS absences FROM attendance_records a JOIN students s ON s.id = a.student_id JOIN classes c ON c.id = a.class_id LEFT JOIN subjects sub ON sub.id = a.subject_id ${filterSql} GROUP BY s.id, s.name, c.name, c.school_year, sub.name HAVING COUNT(a.id) > 0 AND CAST(SUM(CASE WHEN a.status IN ('present','late') THEN 1 ELSE 0 END) AS REAL) / COUNT(a.id) < 0.85 ORDER BY CAST(SUM(CASE WHEN a.status IN ('present','late') THEN 1 ELSE 0 END) AS REAL) / COUNT(a.id), s.name LIMIT 100`),
       prepared(`SELECT s.id, s.name, c.name AS class_name, c.school_year, COALESCE(sub.name, 'Geral da turma') AS subject_name, COUNT(a.id) AS record_count, SUM(CASE WHEN a.status IN ('present','late') THEN 1 ELSE 0 END) AS attended, SUM(CASE WHEN a.status = 'absent' THEN 1 ELSE 0 END) AS absences, SUM(CASE WHEN a.status = 'justified' THEN 1 ELSE 0 END) AS justified FROM attendance_records a JOIN students s ON s.id = a.student_id JOIN classes c ON c.id = a.class_id LEFT JOIN subjects sub ON sub.id = a.subject_id ${filterSql} GROUP BY s.id, s.name, c.name, c.school_year, sub.name ORDER BY c.name, s.name`),
       prepared(`SELECT a.attendance_date AS date, COUNT(*) AS total, SUM(CASE WHEN a.status IN ('present','late') THEN 1 ELSE 0 END) AS attended FROM attendance_records a ${filterSql} GROUP BY a.attendance_date ORDER BY a.attendance_date`),
+      prepared(`SELECT a.attendance_date AS date, a.status, COALESCE(a.notes, '') AS notes, COALESCE(sub.name, 'Geral da turma') AS subject FROM attendance_records a LEFT JOIN subjects sub ON sub.id = a.subject_id ${filterSql} ORDER BY a.attendance_date, sub.name`),
       db.prepare(`SELECT id, name, school_year FROM classes WHERE status = 'active' ORDER BY school_year DESC, name`),
       db.prepare(`SELECT id, name FROM subjects WHERE status = 'active' ORDER BY name`),
       db.prepare(`SELECT DISTINCT school_year FROM classes WHERE status = 'active' ORDER BY school_year DESC`),
@@ -1386,6 +1388,7 @@ async function handleApi(request, env, path) {
     const riskStudents = riskResult.results.map(withPercent);
     const students = studentResult.results.map(withPercent);
     const trend = trendResult.results.map(row => ({ date: row.date, total: Number(row.total), attended: Number(row.attended), percent: row.total ? Math.round((Number(row.attended) / Number(row.total)) * 1000) / 10 : 0 }));
+    const attendanceDetails = attendanceDetailResult.results;
     let comparison = null;
     if (from && to) {
       const fromDate = new Date(`${from}T00:00:00Z`); const toDate = new Date(`${to}T00:00:00Z`); const days = Math.floor((toDate - fromDate) / 86400000) + 1;
@@ -1395,12 +1398,13 @@ async function handleApi(request, env, path) {
       if (classId) { previousWhere.push("a.class_id = ?"); previousBindings.push(classId); }
       if (subjectId) { previousWhere.push("a.subject_id = ?"); previousBindings.push(subjectId); }
       if (schoolYear) { previousWhere.push("a.school_year = ?"); previousBindings.push(schoolYear); }
+      if (requestedStudentId) { previousWhere.push("a.student_id = ?"); previousBindings.push(requestedStudentId); }
       const previous = await db.prepare(`SELECT COUNT(*) AS total, SUM(CASE WHEN a.status IN ('present','late') THEN 1 ELSE 0 END) AS attended FROM attendance_records a WHERE ${previousWhere.join(" AND ")}`).bind(...previousBindings).first();
       const previousTotal = Number(previous?.total || 0); const previousPercent = previousTotal ? Math.round((Number(previous.attended || 0) / previousTotal) * 1000) / 10 : 0;
       if (previousTotal) comparison = { from: previousFrom, to: previousTo, total: previousTotal, percent: previousPercent, difference: Math.round((overallPercent - previousPercent) * 10) / 10 };
     }
     const filterOptions = assignment ? { classes: filterClassResult.results.filter(row => Number(row.id) === classId), subjects: assignment.subject_id ? filterSubjectResult.results.filter(row => Number(row.id) === subjectId) : [], years: [schoolYear] } : { classes: filterClassResult.results, subjects: filterSubjectResult.results, years: filterYearResult.results.map(row => Number(row.school_year)) };
-    return json({ distribution, total, overallPercent, studentCount: new Set(students.map(row => row.id)).size, classRanking, riskStudents, students, trend, comparison, filters: { from, to, classId: classId || null, subjectId: subjectId || null, schoolYear: schoolYear || null }, filterOptions });
+    return json({ distribution, total, overallPercent, studentCount: new Set(students.map(row => row.id)).size, classRanking, riskStudents, students, trend, attendanceDetails, comparison, filters: { from, to, classId: classId || null, subjectId: subjectId || null, schoolYear: schoolYear || null, studentId: requestedStudentId || null }, filterOptions });
   }
 
   if (path === "/api/audit" && request.method === "GET") {

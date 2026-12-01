@@ -671,6 +671,28 @@ async function handleAgendas(req, res, path) {
   return json(res, 201, { ok: true, id: -Number(inserted.rows[0].id), agenda: saved });
 }
 
+async function handleAgendaReports(req, res, path) {
+  if (path !== '/api/report-agendas' || req.method !== 'GET') return null;
+  const user = await requireUser(req, MANAGER_ROLES), context = await academicContext(req);
+  const from = String(req.query.from || '').slice(0, 10), to = String(req.query.to || '').slice(0, 10);
+  const classId = Number(req.query.class_id || 0), subjectId = Number(req.query.subject_id || 0), schoolYear = Number(req.query.school_year || 0);
+  const teacher = String(req.query.teacher || '').trim().toLocaleLowerCase('pt-BR');
+  if ((from && !/^\d{4}-\d{2}-\d{2}$/.test(from)) || (to && !/^\d{4}-\d{2}-\d{2}$/.test(to)) || (from && to && from > to)) return json(res, 400, { error: 'O período informado é inválido.' });
+  let entries = await allAgendas(req, context, user);
+  entries = entries.filter(item => {
+    const ids = [...(Array.isArray(item.subject_ids) ? item.subject_ids : []), ...(Array.isArray(item.subjects) ? item.subjects.map(subject => subject.id) : []), item.subject_id].map(Number).filter(Boolean);
+    const klass = context.classes.find(candidate => Number(candidate.id) === Number(item.class_id));
+    if (from && String(item.agenda_date) < from) return false;
+    if (to && String(item.agenda_date) > to) return false;
+    if (classId && Number(item.class_id) !== classId) return false;
+    if (subjectId && !ids.includes(subjectId)) return false;
+    if (schoolYear && Number(item.school_year || klass?.school_year) !== schoolYear) return false;
+    if (teacher && String(item.teacher_name || item.created_by_name || '').trim().toLocaleLowerCase('pt-BR') !== teacher) return false;
+    return true;
+  }).sort((a, b) => String(a.agenda_date).localeCompare(String(b.agenda_date)) || Number(a.id) - Number(b.id));
+  return json(res, 200, { entries, filters: { from: from || null, to: to || null, classId: classId || null, subjectId: subjectId || null, schoolYear: schoolYear || null, teacher: teacher || null } });
+}
+
 async function nextLocalId(db, table) {
   const result = await db.query(`SELECT GREATEST(COALESCE(MAX(id),0)+1,1000000000) AS id FROM ${table}`);
   return Number(result.rows[0].id);
@@ -1047,6 +1069,10 @@ export default async function handler(req, res) {
     }
     if (path === '/api/agendas' || path === '/api/agenda-status' || path === '/api/agenda-history' || /^\/api\/agendas\/-?\d+(?:\/history)?$/.test(path)) {
       const response = await handleAgendas(req, res, path);
+      if (response !== null) return response;
+    }
+    if (path === '/api/report-agendas') {
+      const response = await handleAgendaReports(req, res, path);
       if (response !== null) return response;
     }
     if (path === '/api/attendance') {
