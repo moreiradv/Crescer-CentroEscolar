@@ -1,5 +1,6 @@
 import pg from 'pg';
 import { filterEnrollmentRecords, mergeEnrollmentRecords } from './enrollment-recovery.js';
+import { canAccessAgenda, findAssignment, visibleClassIds } from './teacher-access.js';
 
 const { Pool } = pg;
 const OLD_API = 'https://crescer-gestao-escolar.davi-gonzaga1.chatgpt.site';
@@ -120,6 +121,51 @@ export async function ensureSchema() {
       updated_at BIGINT NOT NULL
     );
     CREATE INDEX IF NOT EXISTS crescer_teacher_assignment_user_idx ON crescer_teacher_assignment_details (user_id, status, school_year);
+    CREATE TABLE IF NOT EXISTS crescer_teacher_access_assignments (
+      id BIGSERIAL PRIMARY KEY,
+      legacy_assignment_id BIGINT UNIQUE,
+      teacher_user_id BIGINT NOT NULL,
+      class_id BIGINT NOT NULL,
+      subject_id BIGINT NOT NULL,
+      school_year INTEGER NOT NULL,
+      education_stage TEXT NOT NULL,
+      can_attendance BOOLEAN NOT NULL DEFAULT TRUE,
+      can_agenda BOOLEAN NOT NULL DEFAULT TRUE,
+      status TEXT NOT NULL DEFAULT 'active',
+      created_by BIGINT,
+      updated_by BIGINT,
+      created_at BIGINT NOT NULL,
+      updated_at BIGINT NOT NULL,
+      UNIQUE (teacher_user_id,class_id,subject_id,school_year)
+    );
+    CREATE INDEX IF NOT EXISTS crescer_teacher_access_user_idx ON crescer_teacher_access_assignments (teacher_user_id,status,school_year);
+    CREATE TABLE IF NOT EXISTS crescer_academic_classes (
+      id BIGINT PRIMARY KEY,
+      payload JSONB NOT NULL,
+      updated_at BIGINT NOT NULL
+    );
+    CREATE TABLE IF NOT EXISTS crescer_academic_subjects (
+      id BIGINT PRIMARY KEY,
+      payload JSONB NOT NULL,
+      updated_at BIGINT NOT NULL
+    );
+    CREATE TABLE IF NOT EXISTS crescer_attendance_records (
+      id BIGSERIAL PRIMARY KEY,
+      attendance_date TEXT NOT NULL,
+      class_id BIGINT NOT NULL,
+      student_id BIGINT NOT NULL,
+      subject_id BIGINT,
+      school_year INTEGER NOT NULL,
+      assignment_id BIGINT REFERENCES crescer_teacher_access_assignments(id),
+      teacher_user_id BIGINT NOT NULL,
+      teacher_name TEXT NOT NULL,
+      status TEXT NOT NULL,
+      notes TEXT,
+      created_at BIGINT NOT NULL,
+      updated_at BIGINT NOT NULL,
+      UNIQUE (attendance_date,student_id,assignment_id)
+    );
+    CREATE INDEX IF NOT EXISTS crescer_attendance_scope_idx ON crescer_attendance_records (attendance_date,class_id,assignment_id);
     CREATE TABLE IF NOT EXISTS crescer_students (
       id BIGINT PRIMARY KEY,
       registration TEXT NOT NULL UNIQUE,
@@ -269,36 +315,69 @@ function normalizedUsers(data) {
   });
 }
 
-async function teacherAssignmentDetails(userId = null) {
+async function migrateLegacyTeacherAssignments(users) {
+  const db = await ensureSchema();
+  const details = await db.query('SELECT * FROM crescer_teacher_assignment_details');
+  const byLegacy = new Map(details.rows.map(item => [Number(item.upstream_assignment_id), item]));
+  const now = Date.now();
+  for (const user of users || []) {
+    if (user.role !== 'Professor') continue;
+    for (const legacy of user.assignments || []) {
+      const detail = byLegacy.get(Number(legacy.id));
+      const classId = Number(detail?.class_id || legacy.class_id);
+      const subjectId = Number(detail?.subject_id || legacy.subject_id);
+      const schoolYear = Number(detail?.school_year || legacy.school_year);
+      if (!classId || !subjectId || !OFFICIAL_SCHOOL_YEARS.includes(schoolYear)) continue;
+      const classPayload = { id: classId, name: detail?.class_name || legacy.class_name || detail?.grade_level || legacy.grade_level || `Turma ${classId}`, grade_level: detail?.grade_level || legacy.grade_level || detail?.class_name || legacy.class_name || null, shift: legacy.shift || null, school_year: schoolYear, status: 'active', teacher_name: user.name || null };
+      const subjectPayload = { id: subjectId, name: detail?.subject_name || legacy.subject_name || `Disciplina ${subjectId}`, education_stage: detail?.education_stage || legacy.education_stage || '', status: 'active', components: [] };
+      await db.query(`INSERT INTO crescer_academic_classes (id,payload,updated_at) VALUES ($1,$2::jsonb,$3) ON CONFLICT (id) DO NOTHING`, [classId, JSON.stringify(classPayload), now]);
+      await db.query(`INSERT INTO crescer_academic_subjects (id,payload,updated_at) VALUES ($1,$2::jsonb,$3) ON CONFLICT (id) DO NOTHING`, [subjectId, JSON.stringify(subjectPayload), now]);
+      await db.query(`INSERT INTO crescer_teacher_access_assignments
+        (legacy_assignment_id,teacher_user_id,class_id,subject_id,school_year,education_stage,can_attendance,can_agenda,status,created_at,updated_at)
+        VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$10)
+        ON CONFLICT (teacher_user_id,class_id,subject_id,school_year) DO NOTHING`,
+        [Number(legacy.id) || null, Number(user.id), classId, subjectId, schoolYear, String(detail?.education_stage || legacy.education_stage || ''), detail ? Boolean(detail.can_attendance) : legacy.can_attendance !== 0, detail ? Boolean(detail.can_agenda) : legacy.can_agenda !== 0, String(detail?.status || legacy.status || 'active'), now]);
+    }
+  }
+}
+
+async function teacherAccessAssignments(req, userId = null, context = null) {
   const db = await ensureSchema();
   const result = userId
-    ? await db.query('SELECT * FROM crescer_teacher_assignment_details WHERE user_id=$1 ORDER BY school_year, grade_level, subject_name', [Number(userId)])
-    : await db.query('SELECT * FROM crescer_teacher_assignment_details ORDER BY user_id, school_year, grade_level, subject_name');
-  return result.rows;
+    ? await db.query('SELECT * FROM crescer_teacher_access_assignments WHERE teacher_user_id=$1 ORDER BY school_year,class_id,subject_id,id', [Number(userId)])
+    : await db.query('SELECT * FROM crescer_teacher_access_assignments ORDER BY teacher_user_id,school_year,class_id,subject_id,id');
+  const academic = context || await academicContext(req);
+  return result.rows.map(row => {
+    const klass = academic.classes.find(item => Number(item.id) === Number(row.class_id));
+    const subject = academic.subjects.find(item => Number(item.id) === Number(row.subject_id));
+    return { ...row, id: Number(row.id), user_id: Number(row.teacher_user_id), class_id: Number(row.class_id), subject_id: Number(row.subject_id), school_year: Number(row.school_year), class_name: klass?.name || 'Turma não encontrada', grade_level: klass?.grade_level || klass?.name || null, shift: klass?.shift || null, subject_name: subject?.name || 'Disciplina não encontrada', can_attendance: row.can_attendance ? 1 : 0, can_agenda: row.can_agenda ? 1 : 0 };
+  });
 }
 
-function mergeTeacherDetails(users, details) {
-  return users.map(user => ({ ...user, assignments: (user.assignments || []).map(assignment => {
-    const detail = details.find(item => Number(item.upstream_assignment_id) === Number(assignment.id));
-    return detail ? { ...assignment, ...detail, id: Number(assignment.id), user_id: Number(user.id), class_id: Number(detail.class_id), subject_id: detail.subject_id === null ? null : Number(detail.subject_id), school_year: Number(detail.school_year), can_attendance: detail.can_attendance ? 1 : 0, can_agenda: detail.can_agenda ? 1 : 0 } : assignment;
-  }) }));
+function attachTeacherAssignments(users, assignments) {
+  return users.map(user => ({ ...user, assignments: assignments.filter(item => Number(item.teacher_user_id) === Number(user.id)) }));
 }
 
-async function persistTeacherDetail(req, assignmentId, userId, input, status = 'active') {
+async function saveTeacherAssignment(req, teacherUserId, input, assignmentId = null, actorId = null) {
+  const prepared = await ensureUpstreamTeacherClass(req, input);
   const context = await academicContext(req);
-  const klass = context.classes.find(item => Number(item.id) === Number(input.classId));
-  const subject = context.subjects.find(item => Number(item.id) === Number(input.subjectId));
-  if (!klass) throw Object.assign(new Error('A série confirmada não foi recuperada do banco de dados.'), { status: 409 });
-  const db = await ensureSchema(), now = Date.now();
-  await db.query(`INSERT INTO crescer_teacher_assignment_details (upstream_assignment_id,user_id,education_stage,class_id,subject_id,school_year,grade_level,class_name,subject_name,can_attendance,can_agenda,status,created_at,updated_at)
-    VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$13)
-    ON CONFLICT (upstream_assignment_id) DO UPDATE SET user_id=EXCLUDED.user_id,education_stage=EXCLUDED.education_stage,class_id=EXCLUDED.class_id,subject_id=EXCLUDED.subject_id,school_year=EXCLUDED.school_year,grade_level=EXCLUDED.grade_level,class_name=EXCLUDED.class_name,subject_name=EXCLUDED.subject_name,can_attendance=EXCLUDED.can_attendance,can_agenda=EXCLUDED.can_agenda,status=EXCLUDED.status,updated_at=EXCLUDED.updated_at`,
-    [Number(assignmentId), Number(userId), String(input.educationStage || ''), Number(klass.id), Number(input.subjectId) || null, Number(klass.school_year), officialGrade(klass.grade_level || klass.name) || klass.grade_level || klass.name, officialGrade(klass.name) || klass.name, subject?.name || null, input.canAttendance !== false, input.canAgenda !== false, status, now]);
-}
-
-async function setTeacherDetailStatus(assignmentId, status) {
-  const db = await ensureSchema();
-  await db.query('UPDATE crescer_teacher_assignment_details SET status=$1,updated_at=$2 WHERE upstream_assignment_id=$3', [status, Date.now(), Number(assignmentId)]);
+  const klass = context.classes.find(item => Number(item.id) === Number(prepared.classId));
+  const subject = context.subjects.find(item => Number(item.id) === Number(prepared.subjectId));
+  if (!klass || !subject) throw Object.assign(new Error('Selecione uma turma e uma disciplina existentes.'), { status: 400 });
+  if (Number(klass.school_year) !== Number(prepared.schoolYear || klass.school_year)) throw Object.assign(new Error('A turma não pertence ao ano letivo informado.'), { status: 400 });
+  const db = await ensureSchema(), now = Date.now(), status = prepared.status === 'inactive' ? 'inactive' : 'active';
+  if (assignmentId) {
+    const updated = await db.query(`UPDATE crescer_teacher_access_assignments SET class_id=$1,subject_id=$2,school_year=$3,education_stage=$4,can_attendance=$5,can_agenda=$6,status=$7,updated_by=$8,updated_at=$9 WHERE id=$10 AND teacher_user_id=$11 RETURNING id`,
+      [Number(klass.id), Number(subject.id), Number(klass.school_year), String(prepared.educationStage || ''), prepared.canAttendance !== false, prepared.canAgenda !== false, status, actorId, now, Number(assignmentId), Number(teacherUserId)]);
+    if (!updated.rowCount) throw Object.assign(new Error('Atribuição não encontrada.'), { status: 404 });
+    return Number(updated.rows[0].id);
+  }
+  const inserted = await db.query(`INSERT INTO crescer_teacher_access_assignments
+    (teacher_user_id,class_id,subject_id,school_year,education_stage,can_attendance,can_agenda,status,created_by,updated_by,created_at,updated_at)
+    VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$9,$10,$10)
+    ON CONFLICT (teacher_user_id,class_id,subject_id,school_year) DO UPDATE SET education_stage=EXCLUDED.education_stage,can_attendance=EXCLUDED.can_attendance,can_agenda=EXCLUDED.can_agenda,status='active',updated_by=EXCLUDED.updated_by,updated_at=EXCLUDED.updated_at RETURNING id`,
+    [Number(teacherUserId), Number(klass.id), Number(subject.id), Number(klass.school_year), String(prepared.educationStage || ''), prepared.canAttendance !== false, prepared.canAgenda !== false, status, actorId, now]);
+  return Number(inserted.rows[0].id);
 }
 
 async function ensureUpstreamTeacherClass(req, input) {
@@ -327,78 +406,47 @@ async function handleTeacherAssignments(req, res, path) {
     await requireUser(req, MANAGER_ROLES);
     const result = await upstream(req, path, { method: 'GET', copyQuery: false });
     if (result.status !== 200) return json(res, result.status, result.data);
-    const users = normalizedUsers(result.data), details = await teacherAssignmentDetails();
-    return json(res, 200, { ...result.data, users: mergeTeacherDetails(users, details) });
+    const users = normalizedUsers(result.data);
+    await migrateLegacyTeacherAssignments(users);
+    return json(res, 200, { ...result.data, users: attachTeacherAssignments(users, await teacherAccessAssignments(req)) });
   }
   if (path === '/api/users' && req.method === 'POST') {
-    await requireUser(req, MANAGER_ROLES);
+    const actor = await requireUser(req, MANAGER_ROLES);
     let input = await body(req);
     if (String(input.role || '') === 'Professor') input = await ensureUpstreamTeacherClass(req, input);
     const result = await upstream(req, path, { method: 'POST', copyQuery: false, body: input });
-    if (result.status < 300 && String(input.role || '') === 'Professor') {
-      const usersResponse = await upstream(req, '/api/users', { method: 'GET', copyQuery: false });
-      const created = normalizedUsers(usersResponse.data).find(user => Number(user.id) === Number(result.data.id));
-      const assignment = created?.assignments.find(item => Number(item.class_id) === Number(input.classId)) || created?.assignments[0];
-      if (assignment) await persistTeacherDetail(req, assignment.id, created.id, input, assignment.status || 'active');
-    }
+    if (result.status < 300 && String(input.role || '') === 'Professor' && Number(input.subjectId)) await saveTeacherAssignment(req, Number(result.data.id), input, null, Number(actor.id));
     return json(res, result.status, result.data);
   }
   const collectionMatch = path.match(/^\/api\/users\/(\d+)\/assignments$/);
   if (collectionMatch && req.method === 'POST') {
-    await requireUser(req, MANAGER_ROLES);
-    const input = await ensureUpstreamTeacherClass(req, await body(req));
-    const result = await upstream(req, path, { method: 'POST', copyQuery: false, body: input });
-    if (result.status < 300 && result.data.id) await persistTeacherDetail(req, result.data.id, Number(collectionMatch[1]), input, 'active');
-    return json(res, result.status, result.data);
+    const actor = await requireUser(req, MANAGER_ROLES);
+    const id = await saveTeacherAssignment(req, Number(collectionMatch[1]), await body(req), null, Number(actor.id));
+    return json(res, 201, { ok: true, id });
   }
   const match = path.match(/^\/api\/teacher-assignments\/(\d+)$/);
   if (!match || req.method !== 'PUT') return null;
-  await requireUser(req, MANAGER_ROLES);
+  const actor = await requireUser(req, MANAGER_ROLES);
   const rawInput = await body(req);
   if (rawInput.classId === undefined && rawInput.educationStage === undefined && rawInput.subjectId === undefined) {
-    const result = await upstream(req, path, { method: 'PUT', copyQuery: false, body: rawInput });
-    if (result.status < 300) await setTeacherDetailStatus(Number(match[1]), rawInput.status === 'inactive' ? 'inactive' : 'active');
-    return json(res, result.status, result.data);
+    const db = await ensureSchema();
+    const result = await db.query('UPDATE crescer_teacher_access_assignments SET status=$1,updated_by=$2,updated_at=$3 WHERE id=$4 RETURNING id', [rawInput.status === 'inactive' ? 'inactive' : 'active', Number(actor.id), Date.now(), Number(match[1])]);
+    return result.rowCount ? json(res, 200, { ok: true, id: Number(match[1]) }) : json(res, 404, { error: 'Atribuição não encontrada.' });
   }
-  const input = await ensureUpstreamTeacherClass(req, rawInput);
-  const usersResponse = await upstream(req, '/api/users', { method: 'GET', copyQuery: false });
-  if (usersResponse.status !== 200) return json(res, usersResponse.status, usersResponse.data);
-  const assignmentId = Number(match[1]);
-  const users = mergeTeacherDetails(normalizedUsers(usersResponse.data), await teacherAssignmentDetails());
-  const teacher = users.find(user => user.assignments.some(item => Number(item.id) === assignmentId));
-  const current = teacher?.assignments.find(item => Number(item.id) === assignmentId);
-  if (!teacher || !current) return json(res, 404, { error: 'Atribuição não encontrada.' });
-  const subjectId = Number(input.subjectId) || null, classId = Number(input.classId);
-  const sameScope = Number(current.class_id) === classId && (Number(current.subject_id) || null) === subjectId;
-  if (sameScope) {
-    const updated = await upstream(req, path, { method: 'PUT', copyQuery: false, body: { status: input.status === 'inactive' ? 'inactive' : 'active' } });
-    if (updated.status < 300) await persistTeacherDetail(req, assignmentId, teacher.id, input, input.status === 'inactive' ? 'inactive' : 'active');
-    return json(res, updated.status, updated.status < 300 ? { ok: true, id: assignmentId } : updated.data);
-  }
-  let replacementId;
-  const equivalent = teacher.assignments.find(item => Number(item.id) !== assignmentId && Number(item.class_id) === classId && (Number(item.subject_id) || null) === subjectId);
-  if (equivalent) {
-    const activated = await upstream(req, `/api/teacher-assignments/${equivalent.id}`, { method: 'PUT', copyQuery: false, body: { status: 'active' } });
-    if (activated.status >= 300) return json(res, activated.status, activated.data);
-    replacementId = Number(equivalent.id);
-  } else {
-    const created = await upstream(req, `/api/users/${teacher.id}/assignments`, { method: 'POST', copyQuery: false, body: input });
-    if (created.status >= 300) return json(res, created.status, created.data);
-    replacementId = Number(created.data.id);
-  }
-  await persistTeacherDetail(req, replacementId, teacher.id, input, 'active');
-  const deactivated = await upstream(req, path, { method: 'PUT', copyQuery: false, body: { status: 'inactive' } });
-  if (deactivated.status >= 300) return json(res, deactivated.status, deactivated.data);
-  await setTeacherDetailStatus(assignmentId, 'inactive');
-  return json(res, 200, { ok: true, replaced: true });
+  const db = await ensureSchema();
+  const current = await db.query('SELECT teacher_user_id FROM crescer_teacher_access_assignments WHERE id=$1', [Number(match[1])]);
+  if (!current.rowCount) return json(res, 404, { error: 'Atribuição não encontrada.' });
+  const id = await saveTeacherAssignment(req, Number(current.rows[0].teacher_user_id), rawInput, Number(match[1]), Number(actor.id));
+  return json(res, 200, { ok: true, id });
 }
 
 async function handleTeacherSession(req, res, path) {
   if (path !== '/api/session' || req.method !== 'GET') return null;
   const result = await upstream(req, path, { method: 'GET', copyQuery: false });
   if (result.status !== 200 || !result.data.user || result.data.user.role !== 'Professor') return json(res, result.status, result.data);
-  const details = await teacherAssignmentDetails(result.data.user.id);
-  const [user] = mergeTeacherDetails([result.data.user], details);
+  const identity = { ...result.data.user, id: Number(result.data.user.id) };
+  await migrateLegacyTeacherAssignments([identity]);
+  const user = { ...identity, assignments: await teacherAccessAssignments(req, identity.id) };
   const selectedId = Number(req.headers['x-teacher-assignment-id'] || user.assignment?.id || user.assignments?.[0]?.id || 0);
   user.assignment = user.assignments.find(item => Number(item.id) === selectedId && item.status === 'active') || user.assignments.find(item => item.status === 'active') || null;
   return json(res, 200, { ...result.data, user });
@@ -409,8 +457,9 @@ async function requireUser(req, roles) {
   if (session.status !== 200 || !session.data.user) throw Object.assign(new Error('Sua sessão expirou. Entre novamente.'), { status: 401 });
   let user = session.data.user;
   if (user.role === 'Professor') {
-    const details = await teacherAssignmentDetails(user.id);
-    [user] = mergeTeacherDetails([user], details);
+    user = { ...user, id: Number(user.id) };
+    await migrateLegacyTeacherAssignments([user]);
+    user.assignments = await teacherAccessAssignments(req, user.id);
     const selectedId = Number(req.headers['x-teacher-assignment-id'] || user.assignment?.id || user.assignments?.[0]?.id || 0);
     user.assignment = user.assignments.find(item => Number(item.id) === selectedId && item.status === 'active') || user.assignments.find(item => item.status === 'active') || null;
   }
@@ -423,10 +472,24 @@ async function academicContext(req) {
     upstream(req, '/api/classes', { method: 'GET', copyQuery: false }),
     upstream(req, '/api/academic-config', { method: 'GET', copyQuery: false }),
   ]);
-  return {
-    classes: classResponse.status === 200 ? classResponse.data.classes || [] : [],
-    subjects: configResponse.status === 200 ? configResponse.data.subjects || [] : [],
-  };
+  const db = await ensureSchema(), now = Date.now();
+  for (const item of classResponse.status === 200 ? classResponse.data.classes || [] : []) if (Number(item.id)) await db.query(`INSERT INTO crescer_academic_classes (id,payload,updated_at) VALUES ($1,$2::jsonb,$3) ON CONFLICT (id) DO UPDATE SET payload=EXCLUDED.payload,updated_at=EXCLUDED.updated_at`, [Number(item.id), JSON.stringify(item), now]);
+  for (const item of configResponse.status === 200 ? configResponse.data.subjects || [] : []) if (Number(item.id)) await db.query(`INSERT INTO crescer_academic_subjects (id,payload,updated_at) VALUES ($1,$2::jsonb,$3) ON CONFLICT (id) DO UPDATE SET payload=EXCLUDED.payload,updated_at=EXCLUDED.updated_at`, [Number(item.id), JSON.stringify(item), now]);
+  const [cachedClasses,cachedSubjects] = await Promise.all([db.query('SELECT payload FROM crescer_academic_classes ORDER BY id'),db.query('SELECT payload FROM crescer_academic_subjects ORDER BY id')]);
+  return { classes: cachedClasses.rows.map(row => row.payload), subjects: cachedSubjects.rows.map(row => row.payload) };
+}
+
+async function handleAcademicCatalog(req, res, path) {
+  if (req.method !== 'GET' || !['/api/classes','/api/academic-config'].includes(path)) return null;
+  const user = await requireUser(req, PEDAGOGICAL_ROLES), context = await academicContext(req);
+  if (path === '/api/classes') {
+    const allowed = new Set((user.assignments || []).filter(item => item.status === 'active').map(item => Number(item.class_id)));
+    const classes = user.role === 'Professor' ? context.classes.filter(item => allowed.has(Number(item.id))) : context.classes;
+    return json(res, 200, { classes });
+  }
+  if (user.role !== 'Professor') return json(res, 200, { subjects: context.subjects });
+  const allowed = new Set((user.assignments || []).filter(item => item.status === 'active').map(item => Number(item.subject_id)));
+  return json(res, 200, { subjects: context.subjects.filter(item => allowed.has(Number(item.id))) });
 }
 
 function decorateAgenda(row, context) {
@@ -464,9 +527,7 @@ async function recordAgendaHistory(db, source, agendaId, action, user, beforeDat
 function canChangeAgenda(user, agenda) {
   if (MANAGER_ROLES.has(user.role)) return true;
   if (user.role !== 'Professor') return false;
-  const assignments = (user.assignments || (user.assignment ? [user.assignment] : [])).filter(item => item.status !== 'inactive' && Number(item.class_id) === Number(agenda.class_id) && Number(item.can_agenda));
-  const subjectIds = Array.isArray(agenda.subject_ids) && agenda.subject_ids.length ? agenda.subject_ids.map(Number) : agenda.subject_id ? [Number(agenda.subject_id)] : [];
-  return assignments.some(item => !item.subject_id || !subjectIds.length || subjectIds.includes(Number(item.subject_id)));
+  return canAccessAgenda(user.assignments || [], agenda);
 }
 
 async function allAgendas(req, context, user) {
@@ -476,17 +537,18 @@ async function allAgendas(req, context, user) {
     ensureSchema().then(db => db.query('SELECT upstream_agenda_id FROM crescer_agenda_tombstones')),
     ensureSchema().then(db => db.query('SELECT upstream_agenda_id,payload FROM crescer_agenda_upstream_overrides')),
   ]);
-  if (oldResponse.status === 401 || oldResponse.status === 403) throw Object.assign(new Error(oldResponse.data.error || 'Acesso negado.'), { status: oldResponse.status });
+  if (oldResponse.status === 401) throw Object.assign(new Error(oldResponse.data.error || 'Acesso negado.'), { status: oldResponse.status });
   const tombstones = new Set(tombstoneResult.rows.map(item => Number(item.upstream_agenda_id)));
   const overrides = new Map(overrideResult.rows.map(item => [Number(item.upstream_agenda_id), item.payload]));
   const oldRows = oldResponse.status === 200 ? (oldResponse.data.agendas || []).filter(item => !tombstones.has(Number(item.id))).map(item => ({ ...item, ...(overrides.get(Number(item.id)) || {}), id: Number(item.id), status: overrides.get(Number(item.id))?.status || item.status || 'Concluída', agenda_source: 'upstream' })) : [];
   let localRows = localResult.rows.map(row => decorateAgenda(row, context));
+  let visibleOldRows = oldRows;
   if (user.role === 'Professor') {
-    const assignment = user.assignment;
-    if (!assignment) localRows = [];
-    else localRows = localRows.filter(row => Number(row.class_id) === Number(assignment.class_id) && (!assignment.subject_id || row.subject_ids.includes(Number(assignment.subject_id))));
+    const allowed = row => canAccessAgenda(user.assignments || [], row);
+    localRows = localRows.filter(allowed);
+    visibleOldRows = oldRows.filter(allowed);
   }
-  return [...localRows, ...oldRows].sort((a, b) => String(b.agenda_date).localeCompare(String(a.agenda_date)) || Number(b.updated_at || 0) - Number(a.updated_at || 0));
+  return [...localRows, ...visibleOldRows].sort((a, b) => String(b.agenda_date).localeCompare(String(a.agenda_date)) || Number(b.updated_at || 0) - Number(a.updated_at || 0));
 }
 
 async function handleAgendas(req, res, path) {
@@ -505,7 +567,8 @@ async function handleAgendas(req, res, path) {
     const date = String(req.query.date || '').slice(0, 10);
     if (!/^\d{4}-\d{2}-\d{2}$/.test(date)) return json(res, 400, { error: 'Informe uma data válida.' });
     const agendas = (await allAgendas(req, context, user)).filter(item => item.agenda_date === date);
-    const visibleClasses = context.classes.filter(item => item.status !== 'inactive' && (user.role !== 'Professor' || Number(item.id) === Number(user.assignment?.class_id || 0)));
+    const allowedClasses = visibleClassIds(user.assignments || [], 'can_agenda');
+    const visibleClasses = context.classes.filter(item => item.status !== 'inactive' && (user.role !== 'Professor' || allowedClasses.has(Number(item.id))));
     const statuses = visibleClasses.map(klass => {
       const rows = agendas.filter(item => Number(item.class_id) === Number(klass.id));
       const withAgenda = rows.some(item => !Number(item.no_agenda));
@@ -585,10 +648,6 @@ async function handleAgendas(req, res, path) {
   const existing = (await allAgendas(req, context, user)).filter(item => item.agenda_date === agendaDate && Number(item.class_id) === classId && Number(item.id) !== -localId);
   if (noAgenda && existing.length) return json(res, 409, { error: 'Já existe uma agenda registrada para esta turma e data.' });
   if (!noAgenda && existing.some(item => Number(item.no_agenda))) return json(res, 409, { error: 'Esta turma e data estão marcadas como “Não tem agenda”. Edite o registro existente.' });
-  if (!noAgenda && existing.some(item => {
-    const ids = Array.isArray(item.subject_ids) ? item.subject_ids.map(Number) : item.subject_id ? [Number(item.subject_id)] : [];
-    return subjectIds.length ? ids.some(id => subjectIds.includes(id)) : ids.length === 0;
-  })) return json(res, 409, { error: subjectId ? 'Já existe uma agenda de uma das disciplinas selecionadas para a turma e data.' : 'Já existe uma agenda geral para a turma e data.' });
 
   const content = noAgenda ? 'Não tem agenda' : text(input.agenda) || 'Agenda registrada';
   const materials = noAgenda ? [] : (Array.isArray(input.materials) ? input.materials.map(item => String(item).slice(0, 240)).slice(0, 30) : []);
@@ -658,6 +717,54 @@ async function studentRows(db, context, filters = {}) {
   return result.rows.map(row => studentOutput(row, context));
 }
 
+function attendanceAssignment(user, classId) {
+  if (user.role !== 'Professor') return null;
+  return findAssignment(user.assignments || [], { classId, selectedId: user.assignment?.id, capability: 'can_attendance' });
+}
+
+async function handleAttendance(req, res, path) {
+  if (path !== '/api/attendance') return null;
+  const user = await requireUser(req, PEDAGOGICAL_ROLES), db = await ensureSchema(), context = await academicContext(req);
+  if (MANAGER_ROLES.has(user.role)) await syncUpstreamStudents(req, db);
+  const input = req.method === 'POST' ? await body(req) : {};
+  const date = String(input.date || req.query.date || '').slice(0, 10), classId = Number(input.classId || req.query.class_id);
+  if (!/^\d{4}-\d{2}-\d{2}$/.test(date) || !classId) return json(res, 400, { error: 'Informe a data e a turma.' });
+  const klass = context.classes.find(item => Number(item.id) === classId);
+  if (!klass) return json(res, 404, { error: 'Turma não encontrada.' });
+  const assignment = attendanceAssignment(user, classId);
+  if (user.role === 'Professor' && !assignment) return json(res, 403, { error: 'Sua conta não possui atribuição ativa para registrar a frequência desta turma.' });
+  const pupils = await studentRows(db, context, { year: Number(klass.school_year), classId });
+  if (req.method === 'GET') {
+    const values = [date, classId];
+    let assignmentWhere = '';
+    if (assignment) { values.push(Number(assignment.id)); assignmentWhere = ` AND assignment_id=$${values.length}`; }
+    const saved = await db.query(`SELECT DISTINCT ON (student_id) * FROM crescer_attendance_records WHERE attendance_date=$1 AND class_id=$2${assignmentWhere} ORDER BY student_id,updated_at DESC,id DESC`, values);
+    const byStudent = new Map(saved.rows.map(row => [Number(row.student_id), row]));
+    return json(res, 200, { assignmentId: assignment?.id || null, records: pupils.map(student => { const row = byStudent.get(Number(student.id)); return { student_id: Number(student.id), name: student.name, registration: student.registration, status: row?.status || 'present', notes: row?.notes || '' }; }) });
+  }
+  if (req.method !== 'POST') return null;
+  if (!Array.isArray(input.records)) return json(res, 400, { error: 'Envie a lista de frequência dos alunos.' });
+  const allowedStudents = new Set(pupils.map(student => Number(student.id))), validStatuses = new Set(['present','absent','late','justified']);
+  for (const record of input.records) if (!allowedStudents.has(Number(record.studentId)) || !validStatuses.has(String(record.status))) return json(res, 400, { error: 'A frequência contém aluno ou situação inválida para esta turma.' });
+  const client = await db.connect(), now = Date.now();
+  try {
+    await client.query('BEGIN');
+    for (const record of input.records) {
+      if (assignment) {
+        await client.query(`INSERT INTO crescer_attendance_records (attendance_date,class_id,student_id,subject_id,school_year,assignment_id,teacher_user_id,teacher_name,status,notes,created_at,updated_at)
+          VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$11)
+          ON CONFLICT (attendance_date,student_id,assignment_id) DO UPDATE SET status=EXCLUDED.status,notes=EXCLUDED.notes,teacher_user_id=EXCLUDED.teacher_user_id,teacher_name=EXCLUDED.teacher_name,updated_at=EXCLUDED.updated_at`,
+          [date,classId,Number(record.studentId),Number(assignment.subject_id)||null,Number(klass.school_year),Number(assignment.id),Number(user.id),user.name,String(record.status),text(record.notes,1000),now]);
+      } else {
+        const updated = await client.query(`UPDATE crescer_attendance_records SET status=$1,notes=$2,teacher_user_id=$3,teacher_name=$4,updated_at=$5 WHERE attendance_date=$6 AND class_id=$7 AND student_id=$8 AND assignment_id IS NULL`, [String(record.status),text(record.notes,1000),Number(user.id),user.name,now,date,classId,Number(record.studentId)]);
+        if (!updated.rowCount) await client.query(`INSERT INTO crescer_attendance_records (attendance_date,class_id,student_id,subject_id,school_year,assignment_id,teacher_user_id,teacher_name,status,notes,created_at,updated_at) VALUES ($1,$2,$3,NULL,$4,NULL,$5,$6,$7,$8,$9,$9)`, [date,classId,Number(record.studentId),Number(klass.school_year),Number(user.id),user.name,String(record.status),text(record.notes,1000),now]);
+      }
+    }
+    await client.query('COMMIT');
+  } catch (error) { await client.query('ROLLBACK'); throw error; } finally { client.release(); }
+  return json(res, 200, { ok: true, saved: input.records.length, assignmentId: assignment?.id || null });
+}
+
 async function recordStudentHistory(db, studentId, membershipId, action, user, beforeData, afterData) {
   await db.query('INSERT INTO crescer_student_change_history (student_id,membership_id,action,actor_user_id,actor_name,before_data,after_data,created_at) VALUES ($1,$2,$3,$4,$5,$6::jsonb,$7::jsonb,$8)', [studentId, membershipId || null, action, Number(user.id), user.name, beforeData ? JSON.stringify(beforeData) : null, afterData ? JSON.stringify(afterData) : null, Date.now()]);
 }
@@ -670,7 +777,7 @@ async function createAnnualEnrollment(db, studentId, membershipId, classId, scho
 
 async function handleStudents(req, res, path) {
   const user = await requireUser(req, PEDAGOGICAL_ROLES), db = await ensureSchema(), context = await academicContext(req);
-  await syncUpstreamStudents(req, db);
+  if (MANAGER_ROLES.has(user.role)) await syncUpstreamStudents(req, db);
   if (path === '/api/school-years' && req.method === 'GET') {
     const counts = await db.query(`SELECT m.school_year,COUNT(DISTINCT m.class_id)::int AS classes_count,COUNT(DISTINCT m.student_id)::int AS students_count,COUNT(e.id)::int AS enrollments_count FROM crescer_student_memberships m LEFT JOIN crescer_student_annual_enrollments e ON e.membership_id=m.id GROUP BY m.school_year`);
     const byYear = new Map(counts.rows.map(row => [Number(row.school_year), row]));
@@ -873,12 +980,20 @@ export default async function handler(req, res) {
       const response = await handleSummary(req, res, path);
       if (response !== null) return response;
     }
+    if (path === '/api/classes' || path === '/api/academic-config') {
+      const response = await handleAcademicCatalog(req, res, path);
+      if (response !== null) return response;
+    }
     if (path === '/api/library-books' || /^\/api\/library-books\/\d+$/.test(path)) {
       const response = await handleLibrary(req, res, path);
       if (response !== null) return response;
     }
     if (path === '/api/agendas' || path === '/api/agenda-status' || path === '/api/agenda-history' || /^\/api\/agendas\/-?\d+(?:\/history)?$/.test(path)) {
       const response = await handleAgendas(req, res, path);
+      if (response !== null) return response;
+    }
+    if (path === '/api/attendance') {
+      const response = await handleAttendance(req, res, path);
       if (response !== null) return response;
     }
     if (path === '/api/users' || /^\/api\/users\/\d+\/assignments$/.test(path) || /^\/api\/teacher-assignments\/\d+$/.test(path)) {

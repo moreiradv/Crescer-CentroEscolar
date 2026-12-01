@@ -69,7 +69,7 @@
         <button class="nav-item" data-page="matriculas" data-enrollment-only><span class="nav-icon">▣</span><span>Matrículas</span><b class="nav-count" id="enrollmentNavCount">0</b></button>
         <button class="nav-item" data-page="progressao" data-manager-only><span class="nav-icon">⇧</span><span>Regras de progressão</span></button>
         <button class="nav-item" data-page="turmas" data-manager-only><span class="nav-icon">▦</span><span>Turmas e alunos</span></button>
-        <button class="nav-item" data-page="professores" data-manager-only><span class="nav-icon">♧</span><span>Professores</span></button>
+        <button class="nav-item" data-page="professores" data-manager-only><span class="nav-icon">♧</span><span>Atribuições dos Professores</span></button>
         <button class="nav-item" data-page="historico" data-manager-only><span class="nav-icon">↺</span><span>Histórico</span></button>
         <button class="nav-item" data-page="usuarios" data-manager-only><span class="nav-icon">♙</span><span>Usuários</span></button>
       </nav>
@@ -201,7 +201,7 @@
       </div>
 
       <div class="page" id="page-professores">
-        <section class="page-head"><div><p class="eyebrow">Acessos pedagógicos</p><h1>Professores</h1><p>Vincule cada conta somente à turma, disciplina e ano letivo autorizados.</p></div><div class="head-actions"><button class="secondary-btn" id="exportTeacherAccess">⇩ Lista de acessos</button><button class="primary-btn" id="newTeacherBtn">＋ Novo professor</button></div></section>
+        <section class="page-head"><div><p class="eyebrow">Acessos pedagógicos</p><h1>Atribuições dos Professores</h1><p>Uma conta por professor, com todas as turmas, disciplinas e anos letivos autorizados.</p></div><div class="head-actions"><button class="secondary-btn" id="exportTeacherAccess">⇩ Lista de acessos</button><button class="primary-btn" id="newTeacherBtn">＋ Novo professor</button></div></section>
         <section class="teacher-management-note"><span>🔒</span><div><strong>Senhas protegidas</strong><p>O nome de usuário fica visível. A senha temporária aparece somente ao criar ou redefinir o acesso e deve ser trocada no primeiro login.</p></div></section>
         <section class="teacher-account-grid" id="teacherAccountGrid"><article class="panel empty-state">Nenhuma conta de professor cadastrada.</article></section>
       </div>
@@ -411,7 +411,7 @@
   </dialog>
 
   <div class="toast" id="toast"><span>✓</span><div><strong>Registro salvo</strong><p>As informações foram atualizadas.</p></div></div>
-  <script src="./app.js?v=20261119-students1"></script>
+  <script src="./app.js?v=20261130-teacher-access1"></script>
   <script src="./enrollments.js?v=20261119-students1"></script>
   <script src="https://cdn.jsdelivr.net/npm/jspdf@2.5.2/dist/jspdf.umd.min.js"></script>
   <script src="https://cdn.jsdelivr.net/npm/docx@8.5.0/build/index.umd.js"></script>

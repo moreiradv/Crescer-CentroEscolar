@@ -6,6 +6,7 @@
     "build": "node scripts/build.mjs",
     "validate": "node scripts/validate.mjs",
     "test:integration": "node scripts/test-progressions.mjs",
-    "test:recovery": "node scripts/test-enrollment-recovery.mjs"
+    "test:recovery": "node scripts/test-enrollment-recovery.mjs",
+    "test:teacher-access": "node scripts/test-teacher-access.mjs"
   }
 }
