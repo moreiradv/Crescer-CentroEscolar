@@ -10,6 +10,7 @@
     "test:teacher-access": "node scripts/test-teacher-access.mjs",
     "test:indicators": "node scripts/test-unified-indicators.mjs",
     "test:no-registration": "node scripts/test-no-student-registration.mjs",
-    "test:custom-reports": "node scripts/test-custom-reports.mjs"
+    "test:custom-reports": "node scripts/test-custom-reports.mjs",
+    "test:batch-progression": "node scripts/test-batch-progression.mjs"
   }
 }

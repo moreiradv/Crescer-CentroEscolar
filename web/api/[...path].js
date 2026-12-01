@@ -219,6 +219,31 @@ export async function ensureSchema() {
       updated_at BIGINT NOT NULL,
       UNIQUE(student_id, school_year)
     );
+    CREATE TABLE IF NOT EXISTS crescer_progression_batches (
+      id BIGSERIAL PRIMARY KEY,
+      source_class_id BIGINT NOT NULL,
+      target_class_id BIGINT NOT NULL,
+      source_school_year INTEGER NOT NULL,
+      target_school_year INTEGER NOT NULL,
+      source_grade TEXT NOT NULL,
+      target_grade TEXT NOT NULL,
+      total_students INTEGER NOT NULL,
+      progressed_students INTEGER NOT NULL,
+      already_linked_students INTEGER NOT NULL DEFAULT 0,
+      status TEXT NOT NULL,
+      actor_user_id BIGINT NOT NULL,
+      actor_name TEXT NOT NULL,
+      created_at BIGINT NOT NULL
+    );
+    CREATE TABLE IF NOT EXISTS crescer_progression_batch_items (
+      batch_id BIGINT NOT NULL REFERENCES crescer_progression_batches(id) ON DELETE CASCADE,
+      student_id BIGINT NOT NULL REFERENCES crescer_students(id) ON DELETE RESTRICT,
+      source_membership_id BIGINT NOT NULL REFERENCES crescer_student_memberships(id) ON DELETE RESTRICT,
+      target_membership_id BIGINT NOT NULL REFERENCES crescer_student_memberships(id) ON DELETE RESTRICT,
+      created_at BIGINT NOT NULL,
+      PRIMARY KEY (batch_id, student_id)
+    );
+    CREATE INDEX IF NOT EXISTS crescer_progression_batch_route_idx ON crescer_progression_batches (source_class_id,target_class_id,source_school_year,target_school_year);
     CREATE TABLE IF NOT EXISTS crescer_enrollment_snapshots (
       upstream_id BIGINT PRIMARY KEY,
       student_key TEXT NOT NULL,
@@ -988,11 +1013,121 @@ async function handleIndicators(req, res, path) {
   return json(res, result.status, result.data);
 }
 
+async function progressionRules(req) {
+  const result = await upstream(req, '/api/progressions', { method: 'GET', copyQuery: false });
+  if (result.status === 200 && Array.isArray(result.data.rules)) return result.data.rules;
+  return OFFICIAL_GRADES.slice(0, -1).map((grade, index) => ({ id: -(index + 1), from_grade: grade, to_grade: OFFICIAL_GRADES[index + 1], status: 'active' }));
+}
+
+function progressionClass(classItem) {
+  return {
+    id: Number(classItem.id), name: classItem.name, grade_level: classItem.grade_level,
+    shift: classItem.shift, school_year: Number(classItem.school_year),
+  };
+}
+
+async function progressionOverview(req, db, context, rules) {
+  const memberships = await db.query(`SELECT s.id,s.name,m.id AS membership_id,m.class_id,m.school_year
+    FROM crescer_students s JOIN crescer_student_memberships m ON m.student_id=s.id
+    WHERE s.status <> 'inactive' ORDER BY m.school_year,m.class_id,s.name,s.id`);
+  const allLinks = new Map();
+  for (const row of memberships.rows) allLinks.set(`${row.id}:${row.school_year}`, Number(row.class_id));
+  const transitions = [];
+  for (const sourceClass of context.classes.filter(item => item.status !== 'inactive')) {
+    const sourceYear = Number(sourceClass.school_year), targetYear = sourceYear + 1;
+    const students = memberships.rows.filter(row => Number(row.class_id) === Number(sourceClass.id) && Number(row.school_year) === sourceYear);
+    if (!students.length || !OFFICIAL_SCHOOL_YEARS.includes(targetYear)) continue;
+    const rule = rules.find(item => item.status !== 'inactive' && (gradeKey(item.from_grade) === gradeKey(sourceClass.grade_level) || gradeKey(item.from_grade) === gradeKey(sourceClass.name)));
+    if (!rule) continue;
+    const destinations = context.classes.filter(item => item.status !== 'inactive' && Number(item.school_year) === targetYear && (gradeKey(item.grade_level) === gradeKey(rule.to_grade) || gradeKey(item.name) === gradeKey(rule.to_grade)));
+    const suggested = destinations.find(item => item.shift === sourceClass.shift) || destinations[0] || null;
+    const decorated = students.map(student => ({
+      id: Number(student.id), name: student.name, membershipId: Number(student.membership_id),
+      targetClassId: allLinks.get(`${student.id}:${targetYear}`) || null,
+    }));
+    transitions.push({
+      key: `${sourceClass.id}:${targetYear}`, sourceClassId: Number(sourceClass.id), sourceClassName: sourceClass.name,
+      sourceGrade: sourceClass.grade_level || sourceClass.name, sourceYear, targetGrade: rule.to_grade, targetYear,
+      suggestedClassId: suggested ? Number(suggested.id) : null, destinations: destinations.map(progressionClass),
+      students: decorated, totalStudents: decorated.length,
+      pendingStudents: decorated.filter(item => !item.targetClassId).length,
+      alreadyProgressed: decorated.filter(item => item.targetClassId).length,
+    });
+  }
+  const candidates = transitions.flatMap(transition => transition.students.filter(student => !student.targetClassId).map(student => ({
+    id: student.id, name: student.name, class_id: transition.sourceClassId, class_name: transition.sourceClassName,
+    grade_level: transition.sourceGrade, school_year: transition.sourceYear, targetGrade: transition.targetGrade,
+    targetYear: transition.targetYear, suggestedClassId: transition.suggestedClassId, destinations: transition.destinations,
+  })));
+  return { rules, transitions, candidates };
+}
+
+async function executeProgressionBatch(req, res, user, db, context, rules) {
+  const input = await body(req), sourceClassId = Number(input.sourceClassId), targetClassId = Number(input.targetClassId);
+  const sourceYear = Number(input.sourceYear), targetYear = Number(input.targetYear);
+  const sourceClass = context.classes.find(item => Number(item.id) === sourceClassId && Number(item.school_year) === sourceYear && item.status !== 'inactive');
+  const targetClass = context.classes.find(item => Number(item.id) === targetClassId && Number(item.school_year) === targetYear && item.status !== 'inactive');
+  if (!sourceClass || !targetClass) return json(res, 400, { error: 'A turma de origem ou de destino não existe no ano letivo informado.' });
+  if (targetYear !== sourceYear + 1) return json(res, 400, { error: 'A turma de destino deve pertencer ao ano letivo imediatamente seguinte.' });
+  const rule = rules.find(item => item.status !== 'inactive' && (gradeKey(item.from_grade) === gradeKey(sourceClass.grade_level) || gradeKey(item.from_grade) === gradeKey(sourceClass.name)));
+  if (!rule || (gradeKey(targetClass.grade_level) !== gradeKey(rule.to_grade) && gradeKey(targetClass.name) !== gradeKey(rule.to_grade))) return json(res, 400, { error: 'A turma de destino não corresponde à regra de progressão configurada.' });
+  const client = await db.connect(), now = Date.now();
+  try {
+    await client.query('BEGIN');
+    await client.query('SELECT pg_advisory_xact_lock($1)', [2026113001]);
+    const source = await client.query(`SELECT s.id,s.name,m.id AS membership_id FROM crescer_students s
+      JOIN crescer_student_memberships m ON m.student_id=s.id
+      WHERE s.status <> 'inactive' AND m.class_id=$1 AND m.school_year=$2 ORDER BY s.id FOR UPDATE OF s,m`, [sourceClassId, sourceYear]);
+    if (!source.rowCount) throw Object.assign(new Error('Nenhum aluno ativo foi encontrado na turma de origem.'), { status: 409 });
+    const sourceIds = source.rows.map(row => Number(row.id));
+    const expectedIds = Array.isArray(input.expectedStudentIds) ? [...new Set(input.expectedStudentIds.map(Number).filter(Number.isInteger))].sort((a,b) => a-b) : [];
+    if (expectedIds.length && (expectedIds.length !== sourceIds.length || expectedIds.some((id, index) => id !== [...sourceIds].sort((a,b) => a-b)[index]))) throw Object.assign(new Error('A lista da turma mudou desde a conferência. Atualize a página e revise os alunos antes de confirmar.'), { status: 409 });
+    const existing = await client.query('SELECT id,student_id,class_id FROM crescer_student_memberships WHERE school_year=$1 AND student_id=ANY($2::bigint[]) FOR UPDATE', [targetYear, sourceIds]);
+    const conflicts = existing.rows.filter(row => Number(row.class_id) !== targetClassId);
+    if (conflicts.length) throw Object.assign(new Error(`${conflicts.length} aluno(s) já possuem vínculo com outra turma em ${targetYear}. Corrija esses vínculos antes da progressão em lote.`), { status: 409 });
+    const byStudent = new Map(existing.rows.map(row => [Number(row.student_id), row]));
+    let progressed = 0, alreadyLinked = 0;
+    const batch = await client.query(`INSERT INTO crescer_progression_batches (source_class_id,target_class_id,source_school_year,target_school_year,source_grade,target_grade,total_students,progressed_students,already_linked_students,status,actor_user_id,actor_name,created_at)
+      VALUES ($1,$2,$3,$4,$5,$6,$7,0,0,'processing',$8,$9,$10) RETURNING id`, [sourceClassId,targetClassId,sourceYear,targetYear,sourceClass.grade_level || sourceClass.name,targetClass.grade_level || targetClass.name,source.rowCount,Number(user.id),user.name,now]);
+    const batchId = Number(batch.rows[0].id);
+    for (const student of source.rows) {
+      const studentId = Number(student.id); let targetMembership = byStudent.get(studentId);
+      if (!targetMembership) {
+        const membershipId = await nextLocalId(client, 'crescer_student_memberships');
+        const inserted = await client.query(`INSERT INTO crescer_student_memberships (id,student_id,class_id,school_year,is_current,created_at,updated_at)
+          VALUES ($1,$2,$3,$4,FALSE,$5,$5) RETURNING id,student_id,class_id`, [membershipId,studentId,targetClassId,targetYear,now]);
+        targetMembership = inserted.rows[0]; progressed++;
+        await recordStudentHistory(client, studentId, membershipId, 'progressed', user,
+          { class_id: sourceClassId, school_year: sourceYear },
+          { class_id: targetClassId, school_year: targetYear, batch_id: batchId });
+      } else alreadyLinked++;
+      await createAnnualEnrollment(client, studentId, Number(targetMembership.id), targetClassId, targetYear, now);
+      const latest = await client.query('SELECT MAX(school_year)::int AS year FROM crescer_student_memberships WHERE student_id=$1', [studentId]);
+      if (Number(latest.rows[0]?.year) <= targetYear) {
+        await client.query('UPDATE crescer_student_memberships SET is_current=(id=$1),updated_at=CASE WHEN id=$1 THEN $2 ELSE updated_at END WHERE student_id=$3', [Number(targetMembership.id),now,studentId]);
+        await client.query('UPDATE crescer_students SET current_class_id=$1,updated_by=$2,updated_at=$3 WHERE id=$4', [targetClassId,Number(user.id),now,studentId]);
+      }
+      await client.query('INSERT INTO crescer_progression_batch_items (batch_id,student_id,source_membership_id,target_membership_id,created_at) VALUES ($1,$2,$3,$4,$5)', [batchId,studentId,Number(student.membership_id),Number(targetMembership.id),now]);
+    }
+    const verified = await client.query('SELECT COUNT(DISTINCT student_id)::int AS total FROM crescer_student_memberships WHERE school_year=$1 AND class_id=$2 AND student_id=ANY($3::bigint[])', [targetYear,targetClassId,sourceIds]);
+    if (Number(verified.rows[0]?.total) !== source.rowCount) throw new Error('A verificação final não confirmou todos os alunos na turma de destino.');
+    await client.query("UPDATE crescer_progression_batches SET progressed_students=$1,already_linked_students=$2,status='completed' WHERE id=$3", [progressed,alreadyLinked,batchId]);
+    await client.query('COMMIT');
+    return json(res, 200, { ok: true, batchId, totalStudents: source.rowCount, progressedStudents: progressed, alreadyLinkedStudents: alreadyLinked, sourceClassId, targetClassId, sourceYear, targetYear });
+  } catch (error) {
+    await client.query('ROLLBACK');
+    throw error;
+  } finally { client.release(); }
+}
+
 async function handleProgressions(req, res, path) {
-  if (path !== '/api/progressions' || req.method !== 'GET') return null;
-  await requireUser(req, MANAGER_ROLES);
-  const result = await upstream(req, path, { method: 'GET' });
-  return json(res, result.status, withoutStudentRegistration(result.data));
+  if (path !== '/api/progressions' && path !== '/api/progressions/batch') return null;
+  const user = await requireUser(req, MANAGER_ROLES), db = await ensureSchema(), context = await academicContext(req);
+  await syncUpstreamStudents(req, db);
+  const rules = await progressionRules(req);
+  if (path === '/api/progressions' && req.method === 'GET') return json(res, 200, withoutStudentRegistration(await progressionOverview(req, db, context, rules)));
+  if (path === '/api/progressions/batch' && req.method === 'POST') return executeProgressionBatch(req, res, user, db, context, rules);
+  return null;
 }
 
 function bookResponse(row) {
@@ -1055,7 +1190,7 @@ export default async function handler(req, res) {
       const response = await handleIndicators(req, res, path);
       if (response !== null) return response;
     }
-    if (path === '/api/progressions') {
+    if (path === '/api/progressions' || path === '/api/progressions/batch') {
       const response = await handleProgressions(req, res, path);
       if (response !== null) return response;
     }
