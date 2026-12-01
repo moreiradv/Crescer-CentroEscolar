@@ -38,10 +38,11 @@ assert.deepEqual(recovered, [previous], 'o snapshot deve restaurar a matrícula 
 const newStudent = { ...automaticDraft, id: 1000000001, student_id: 19, registration: '2028019', student_name: 'Lívia', school_year: 2028, class_id: 9 };
 const preserved = mergeEnrollmentRecords([previous], [automaticDraft, newStudent]);
 assert.equal(preserved.length, 2);
-assert.ok(preserved.some(row => row.registration === '2028019'));
+assert.ok(preserved.some(row => row.student_id === 19));
 
 assert.deepEqual(filterEnrollmentRecords(preserved, { school_year: 2026 }).map(row => row.id), [14]);
 assert.deepEqual(filterEnrollmentRecords(preserved, { search: 'nadine' }).map(row => row.id), [14]);
+assert.deepEqual(filterEnrollmentRecords(preserved, { search: '2028019' }), [], 'o identificador legado não deve mais ser pesquisável');
 assert.deepEqual(filterEnrollmentRecords(preserved, { class_id: 9 }).map(row => row.id), [1000000001]);
 
 console.log('Enrollment recovery tests passed: previous records win, snapshots restore data, local additions remain visible, and filters preserve results.');

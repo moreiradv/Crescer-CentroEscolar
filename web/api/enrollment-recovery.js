@@ -3,7 +3,7 @@ function normalized(value) {
 }
 
 export function enrollmentIdentity(row) {
-  const student = normalized(row?.registration) || Number(row?.student_id);
+  const student = Number(row?.student_id) || `${normalized(row?.student_name)}:${String(row?.birth_date || '')}`;
   return `${student}:${Number(row?.school_year) || 0}`;
 }
 
@@ -22,7 +22,7 @@ export function filterEnrollmentRecords(rows = [], query = {}) {
   const from = String(query.from || '');
   const to = String(query.to || '');
   return rows.filter(row => {
-    if (search && ![row.student_name, row.registration, row.guardian_name].some(value => normalized(value).includes(search))) return false;
+    if (search && ![row.student_name, row.guardian_name].some(value => normalized(value).includes(search))) return false;
     if (year && Number(row.school_year) !== year) return false;
     if (gradeId && Number(row.grade_id) !== gradeId) return false;
     if (classId && Number(row.class_id) !== classId) return false;

@@ -8,6 +8,7 @@
     "test:integration": "node scripts/test-progressions.mjs",
     "test:recovery": "node scripts/test-enrollment-recovery.mjs",
     "test:teacher-access": "node scripts/test-teacher-access.mjs",
-    "test:indicators": "node scripts/test-unified-indicators.mjs"
+    "test:indicators": "node scripts/test-unified-indicators.mjs",
+    "test:no-registration": "node scripts/test-no-student-registration.mjs"
   }
 }

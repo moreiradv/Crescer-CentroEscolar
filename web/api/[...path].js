@@ -698,7 +698,7 @@ async function syncUpstreamStudents(req, db) {
 function studentOutput(row, context) {
   const klass = context.classes.find(item => Number(item.id) === Number(row.class_id));
   return {
-    id: Number(row.id), membership_id: Number(row.membership_id), registration: row.registration, name: row.name,
+    id: Number(row.id), membership_id: Number(row.membership_id), name: row.name,
     birth_date: row.birth_date, guardian_name: row.guardian_name, guardian_phone: row.guardian_phone,
     mother_name: row.mother_name, father_name: row.father_name, guardian_email: row.guardian_email,
     address: row.address, enrollment_notes: row.enrollment_notes, current_class_id: Number(row.current_class_id) || null,
@@ -706,6 +706,12 @@ function studentOutput(row, context) {
     grade_level: klass?.grade_level || klass?.name || null, shift: klass?.shift || null, school_year: Number(row.school_year),
     is_current: row.is_current ? 1 : 0, status: row.status, created_at: Number(row.created_at), updated_at: Number(row.updated_at),
   };
+}
+
+function withoutStudentRegistration(value) {
+  if (Array.isArray(value)) return value.map(withoutStudentRegistration);
+  if (!value || typeof value !== 'object') return value;
+  return Object.fromEntries(Object.entries(value).filter(([key]) => key !== 'registration').map(([key, item]) => [key, withoutStudentRegistration(item)]));
 }
 
 async function studentRows(db, context, filters = {}) {
@@ -740,7 +746,7 @@ async function handleAttendance(req, res, path) {
     if (assignment) { values.push(Number(assignment.id)); assignmentWhere = ` AND assignment_id=$${values.length}`; }
     const saved = await db.query(`SELECT DISTINCT ON (student_id) * FROM crescer_attendance_records WHERE attendance_date=$1 AND class_id=$2${assignmentWhere} ORDER BY student_id,updated_at DESC,id DESC`, values);
     const byStudent = new Map(saved.rows.map(row => [Number(row.student_id), row]));
-    return json(res, 200, { assignmentId: assignment?.id || null, records: pupils.map(student => { const row = byStudent.get(Number(student.id)); return { student_id: Number(student.id), name: student.name, registration: student.registration, status: row?.status || 'present', notes: row?.notes || '' }; }) });
+    return json(res, 200, { assignmentId: assignment?.id || null, records: pupils.map(student => { const row = byStudent.get(Number(student.id)); return { student_id: Number(student.id), name: student.name, status: row?.status || 'present', notes: row?.notes || '' }; }) });
   }
   if (req.method !== 'POST') return null;
   if (!Array.isArray(input.records)) return json(res, 400, { error: 'Envie a lista de frequência dos alunos.' });
@@ -796,7 +802,7 @@ async function handleStudents(req, res, path) {
     const studentId = Number(historyMatch[1]);
     let academic = await studentRows(db, context, {}); academic = academic.filter(item => item.id === studentId);
     const changes = await db.query('SELECT id,action,actor_user_id,actor_name,before_data,after_data,created_at FROM crescer_student_change_history WHERE student_id=$1 ORDER BY created_at DESC,id DESC', [studentId]);
-    return json(res, 200, { history: academic, changes: changes.rows });
+    return json(res, 200, { history: academic, changes: withoutStudentRegistration(changes.rows) });
   }
   if (!MANAGER_ROLES.has(user.role)) return json(res, 403, { error: 'Somente a Gestão Escolar pode alterar cadastros de alunos.' });
   if (path === '/api/students' && req.method === 'POST') {
@@ -820,17 +826,18 @@ async function handleStudents(req, res, path) {
         await client.query('COMMIT');
         return json(res, 201, { ok: true, id: existingId, membershipId });
       }
-      const registration = text(input.registration, 120), name = text(input.name, 500);
-      if (!registration || !name) throw Object.assign(new Error('Informe a matrícula e o nome do aluno.'), { status: 400 });
+      const name = text(input.name, 500);
+      if (!name) throw Object.assign(new Error('Informe o nome do aluno.'), { status: 400 });
       const studentId = await nextLocalId(client, 'crescer_students'), membershipId = await nextLocalId(client, 'crescer_student_memberships');
+      const internalStudentKey = `SYS-${studentId}`;
       await client.query(`INSERT INTO crescer_students (id,registration,name,birth_date,guardian_name,guardian_phone,mother_name,father_name,guardian_email,address,enrollment_notes,current_class_id,status,created_by,updated_by,created_at,updated_at)
-        VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,'active',$13,$13,$14,$14)`, [studentId, registration, name, input.birthDate || null, text(input.guardianName,500), text(input.guardianPhone,120), text(input.motherName,500), text(input.fatherName,500), text(input.guardianEmail,500), text(input.address), text(input.enrollmentNotes), classId, Number(user.id), now]);
+        VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,'active',$13,$13,$14,$14)`, [studentId, internalStudentKey, name, input.birthDate || null, text(input.guardianName,500), text(input.guardianPhone,120), text(input.motherName,500), text(input.fatherName,500), text(input.guardianEmail,500), text(input.address), text(input.enrollmentNotes), classId, Number(user.id), now]);
       await client.query('INSERT INTO crescer_student_memberships (id,student_id,class_id,school_year,is_current,created_at,updated_at) VALUES ($1,$2,$3,$4,TRUE,$5,$5)', [membershipId, studentId, classId, schoolYear, now]);
       await createAnnualEnrollment(client, studentId, membershipId, classId, schoolYear, now);
-      await recordStudentHistory(client, studentId, membershipId, 'created', user, null, { registration, name, class_id: classId, school_year: schoolYear });
+      await recordStudentHistory(client, studentId, membershipId, 'created', user, null, { name, class_id: classId, school_year: schoolYear });
       await client.query('COMMIT');
       return json(res, 201, { ok: true, id: studentId, membershipId });
-    } catch (error) { await client.query('ROLLBACK'); if (error?.code === '23505') error = Object.assign(new Error('Já existe um aluno com esta matrícula.'), { status: 409 }); throw error; } finally { client.release(); }
+    } catch (error) { await client.query('ROLLBACK'); if (error?.code === '23505') error = Object.assign(new Error('Já existe um aluno com estes dados.'), { status: 409 }); throw error; } finally { client.release(); }
   }
   const match = path.match(/^\/api\/students\/(\d+)$/);
   if (!match) return null;
@@ -850,7 +857,7 @@ async function handleStudents(req, res, path) {
   const client = await db.connect();
   try {
     await client.query('BEGIN');
-    await client.query(`UPDATE crescer_students SET registration=$1,name=$2,birth_date=$3,guardian_name=$4,guardian_phone=$5,mother_name=$6,father_name=$7,guardian_email=$8,address=$9,enrollment_notes=$10,updated_by=$11,updated_at=$12 WHERE id=$13`, [text(input.registration,120), text(input.name,500), input.birthDate || null, text(input.guardianName,500), text(input.guardianPhone,120), text(input.motherName,500), text(input.fatherName,500), text(input.guardianEmail,500), text(input.address), text(input.enrollmentNotes), Number(user.id), now, studentId]);
+    await client.query(`UPDATE crescer_students SET name=$1,birth_date=$2,guardian_name=$3,guardian_phone=$4,mother_name=$5,father_name=$6,guardian_email=$7,address=$8,enrollment_notes=$9,updated_by=$10,updated_at=$11 WHERE id=$12`, [text(input.name,500), input.birthDate || null, text(input.guardianName,500), text(input.guardianPhone,120), text(input.motherName,500), text(input.fatherName,500), text(input.guardianEmail,500), text(input.address), text(input.enrollmentNotes), Number(user.id), now, studentId]);
     await client.query('UPDATE crescer_student_memberships SET class_id=$1,school_year=$2,updated_at=$3 WHERE id=$4 AND student_id=$5', [classId, schoolYear, now, membershipId, studentId]);
     const latest = await client.query('SELECT class_id FROM crescer_student_memberships WHERE student_id=$1 ORDER BY school_year DESC LIMIT 1', [studentId]);
     await client.query('UPDATE crescer_students SET current_class_id=$1 WHERE id=$2', [latest.rows[0]?.class_id || classId, studentId]);
@@ -863,6 +870,21 @@ async function handleStudents(req, res, path) {
 }
 
 async function handleAnnualEnrollments(req, res, path) {
+  const writeMatch = path.match(/^\/api\/enrollments\/(\d+)$/);
+  if ((path === '/api/enrollments' && req.method === 'POST') || (writeMatch && req.method === 'PUT')) {
+    await requireUser(req, ENROLLMENT_ROLES);
+    const input = await body(req);
+    let internalStudentKey = `SYS-ENR-${Date.now()}-${Math.random().toString(36).slice(2,10)}`;
+    if (writeMatch) {
+      const current = await upstream(req, path, { method: 'GET', copyQuery: false });
+      if (current.status === 200 && current.data.enrollment?.registration) internalStudentKey = current.data.enrollment.registration;
+    }
+    const saved = await upstream(req, path, { method: req.method, copyQuery: false, body: { ...input, registration: internalStudentKey } });
+    const cleaned = { ...saved.data };
+    if (cleaned.enrollment) { cleaned.enrollment = { ...cleaned.enrollment }; delete cleaned.enrollment.registration; }
+    delete cleaned.registration;
+    return json(res, saved.status, cleaned);
+  }
   if (req.method !== 'GET') return null;
   const user = await requireUser(req, ENROLLMENT_ROLES), db = await ensureSchema(), context = await academicContext(req);
   await syncUpstreamStudents(req, db);
@@ -874,6 +896,7 @@ async function handleAnnualEnrollments(req, res, path) {
     if (!result.rowCount) return json(res, 404, { error: 'Matrícula anual não encontrada.' });
     const row = result.rows[0], klass = context.classes.find(item => Number(item.id) === Number(row.class_id));
     const enrollment = { ...row, id: Number(row.id), student_id: Number(row.student_id), membership_id: Number(row.membership_id), class_id: Number(row.class_id), code: `MAT-${row.school_year}-${row.student_id}`, grade_id: null, grade_name_snapshot: klass?.grade_level || klass?.name || 'Série vinculada', class_name_snapshot: klass?.name || 'Turma vinculada', enrollment_fee_cents: 0, books_total_cents: 0, uniforms_total_cents: 0, uniform_regular_total_cents: 0, uniform_physical_total_cents: 0, initial_total_cents: 0, monthly_fee_cents: 0, include_first_monthly: 0, created_by_name: 'Gestão Escolar' };
+    delete enrollment.registration;
     return json(res, 200, { enrollment, items: [], history: [] });
   }
   if (match) {
@@ -883,10 +906,12 @@ async function handleAnnualEnrollments(req, res, path) {
       const studentKey = String(Number(enrollment.student_id) || enrollment.registration || `matricula-${upstreamId}`);
       await db.query(`INSERT INTO crescer_enrollment_snapshots (upstream_id,student_key,school_year,payload,detail_payload,synced_at) VALUES ($1,$2,$3,$4::jsonb,$5::jsonb,$6)
         ON CONFLICT (upstream_id) DO UPDATE SET student_key=EXCLUDED.student_key,school_year=EXCLUDED.school_year,payload=EXCLUDED.payload,detail_payload=EXCLUDED.detail_payload,synced_at=EXCLUDED.synced_at`, [upstreamId, studentKey, Number(enrollment.school_year) || null, JSON.stringify(enrollment), JSON.stringify(upstreamDetail.data), Date.now()]);
-      return json(res, 200, upstreamDetail.data);
+      const cleanDetail = { ...upstreamDetail.data, enrollment: { ...upstreamDetail.data.enrollment } };
+      delete cleanDetail.enrollment.registration;
+      return json(res, 200, cleanDetail);
     }
     const backup = await db.query('SELECT detail_payload FROM crescer_enrollment_snapshots WHERE upstream_id=$1', [Number(match[1])]);
-    if (backup.rows[0]?.detail_payload) return json(res, 200, { ...backup.rows[0].detail_payload, recovered_from_backup: true });
+    if (backup.rows[0]?.detail_payload) { const cleanBackup = { ...backup.rows[0].detail_payload, recovered_from_backup: true, enrollment: { ...backup.rows[0].detail_payload.enrollment } }; delete cleanBackup.enrollment.registration; return json(res, 200, cleanBackup); }
     return json(res, upstreamDetail.status, upstreamDetail.data);
   }
   if (path !== '/api/enrollments') return null;
@@ -912,7 +937,16 @@ async function handleAnnualEnrollments(req, res, path) {
   const preservedRows = mergeEnrollmentRecords(upstreamRows, snapshotRows);
   const enrollments = filterEnrollmentRecords(mergeEnrollmentRecords(preservedRows, local), req.query)
     .sort((a, b) => String(b.enrollment_date || '').localeCompare(String(a.enrollment_date || '')) || Number(b.created_at || 0) - Number(a.created_at || 0));
+  enrollments.forEach(item => delete item.registration);
   return json(res, 200, { enrollments, recovered_from_backup: snapshotRows.length > 0 && (old.status !== 200 || upstreamRows.length < snapshotRows.length) });
+}
+
+async function handleEnrollmentLookup(req, res, path) {
+  if (path !== '/api/enrollment-student-lookup' || req.method !== 'GET') return null;
+  await requireUser(req, ENROLLMENT_ROLES);
+  const result = await upstream(req, path, { method: 'GET' });
+  if (result.data.student) { result.data.student = { ...result.data.student }; delete result.data.student.registration; }
+  return json(res, result.status, result.data);
 }
 
 async function handleSummary(req, res, path) {
@@ -922,6 +956,21 @@ async function handleSummary(req, res, path) {
   if (result.status !== 200) return json(res, result.status, result.data);
   const agendas = await allAgendas(req, context, user);
   return json(res, 200, { ...result.data, agendas: agendas.length });
+}
+
+async function handleIndicators(req, res, path) {
+  if (path !== '/api/indicators' || req.method !== 'GET') return null;
+  await requireUser(req, MANAGER_ROLES);
+  const result = await upstream(req, path, { method: 'GET' });
+  for (const collection of ['students','riskStudents']) if (Array.isArray(result.data[collection])) result.data[collection] = result.data[collection].map(item => { const clean = { ...item }; delete clean.registration; return clean; });
+  return json(res, result.status, result.data);
+}
+
+async function handleProgressions(req, res, path) {
+  if (path !== '/api/progressions' || req.method !== 'GET') return null;
+  await requireUser(req, MANAGER_ROLES);
+  const result = await upstream(req, path, { method: 'GET' });
+  return json(res, result.status, withoutStudentRegistration(result.data));
 }
 
 function bookResponse(row) {
@@ -980,6 +1029,14 @@ export default async function handler(req, res) {
       const response = await handleSummary(req, res, path);
       if (response !== null) return response;
     }
+    if (path === '/api/indicators') {
+      const response = await handleIndicators(req, res, path);
+      if (response !== null) return response;
+    }
+    if (path === '/api/progressions') {
+      const response = await handleProgressions(req, res, path);
+      if (response !== null) return response;
+    }
     if (path === '/api/classes' || path === '/api/academic-config') {
       const response = await handleAcademicCatalog(req, res, path);
       if (response !== null) return response;
@@ -1006,6 +1063,10 @@ export default async function handler(req, res) {
     }
     if (path === '/api/enrollments' || /^\/api\/enrollments\/\d+$/.test(path)) {
       const response = await handleAnnualEnrollments(req, res, path);
+      if (response !== null) return response;
+    }
+    if (path === '/api/enrollment-student-lookup') {
+      const response = await handleEnrollmentLookup(req, res, path);
       if (response !== null) return response;
     }
     if (MANAGER_ONLY_ROUTES.some(pattern => pattern.test(path))) await requireUser(req, MANAGER_ROLES);

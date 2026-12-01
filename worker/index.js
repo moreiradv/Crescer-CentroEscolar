@@ -350,7 +350,7 @@ async function ensureAcademicData(db, userId) {
 }
 
 const studentSnapshot = (student, membership = null) => ({
-  id: Number(student.id), registration: student.registration, name: student.name, birth_date: student.birth_date || null,
+  id: Number(student.id), name: student.name, birth_date: student.birth_date || null,
   mother_name: student.mother_name || null, father_name: student.father_name || null, guardian_name: student.guardian_name || null,
   guardian_phone: student.guardian_phone || null, guardian_email: student.guardian_email || null, address: student.address || null,
   enrollment_notes: student.enrollment_notes || null, status: student.status, class_id: Number(student.class_id) || null,
@@ -378,7 +378,7 @@ async function ensureStudentEnrollment(db, user, student, klass, notes = "") {
   const result = await db.prepare(`INSERT INTO enrollments (code, registration, student_id, student_name, birth_date, grade_id, grade_name_snapshot, class_id, class_name_snapshot, school_year, guardian_name, guardian_phone, enrollment_date, notes, status, enrollment_fee_cents, monthly_fee_cents, books_total_cents, uniforms_total_cents, uniform_regular_total_cents, uniform_physical_total_cents, include_first_monthly, initial_total_cents, created_by, updated_by, created_at, updated_at, completed_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'draft', ?, ?, 0, 0, 0, 0, 0, ?, ?, ?, ?, ?, NULL)`)
     .bind(code, student.registration, student.id, student.name, student.birth_date || "", grade.id, grade.name, klass.id, klass.name, klass.school_year, student.guardian_name || "", student.guardian_phone || "", enrollmentDate, String(notes || student.enrollment_notes || `Matrícula preparada para ${klass.name} — ${klass.school_year}.`).trim(), grade.enrollment_fee_cents, grade.monthly_fee_cents, grade.enrollment_fee_cents, user.id, user.id, now, now).run();
   const enrollmentId = Number(result.meta.last_row_id);
-  await db.prepare(`INSERT INTO enrollment_history (enrollment_id, user_id, action, details, created_at) VALUES (?, ?, 'created_draft', ?, ?)`).bind(enrollmentId, user.id, `${student.registration} • ${student.name} • ${klass.school_year}`, now).run();
+  await db.prepare(`INSERT INTO enrollment_history (enrollment_id, user_id, action, details, created_at) VALUES (?, ?, 'created_draft', ?, ?)`).bind(enrollmentId, user.id, `${student.name} • ${klass.school_year}`, now).run();
   return { id: enrollmentId, created: true };
 }
 
@@ -667,23 +667,23 @@ async function handleEnrollmentApi(request, db, path) {
   if (path === "/api/enrollments" && request.method === "GET") {
     const params = new URL(request.url).searchParams; const search = String(params.get("search") || "").trim(); const schoolYear = Number(params.get("school_year") || 0); const gradeId = Number(params.get("grade_id") || 0); const classId = Number(params.get("class_id") || 0); const from = String(params.get("from") || ""); const to = String(params.get("to") || "");
     const where = []; const values = [];
-    if (search) { where.push(`(e.student_name LIKE ? OR e.registration LIKE ? OR e.guardian_name LIKE ?)`); values.push(`%${search}%`, `%${search}%`, `%${search}%`); }
+    if (search) { where.push(`(e.student_name LIKE ? OR e.guardian_name LIKE ?)`); values.push(`%${search}%`, `%${search}%`); }
     if (schoolYear) { where.push(`e.school_year = ?`); values.push(schoolYear); }
     if (gradeId) { where.push(`e.grade_id = ?`); values.push(gradeId); }
     if (classId) { where.push(`e.class_id = ?`); values.push(classId); }
     if (/^\d{4}-\d{2}-\d{2}$/.test(from)) { where.push(`e.enrollment_date >= ?`); values.push(from); }
     if (/^\d{4}-\d{2}-\d{2}$/.test(to)) { where.push(`e.enrollment_date <= ?`); values.push(to); }
     const result = await db.prepare(`SELECT e.*, u.name AS created_by_name FROM enrollments e LEFT JOIN users u ON u.id = e.created_by ${where.length ? `WHERE ${where.join(" AND ")}` : ""} ORDER BY e.enrollment_date DESC, e.created_at DESC LIMIT 500`).bind(...values).all();
-    return json({ enrollments: result.results });
+    return json({ enrollments: result.results.map(({ registration: _registration, ...item }) => item) });
   }
 
   if (path === "/api/enrollment-student-lookup" && request.method === "GET") {
-    const params = new URL(request.url).searchParams; const registration = String(params.get("registration") || "").trim(); const name = String(params.get("name") || "").trim(); const birthDate = String(params.get("birth_date") || "").trim();
-    if (!registration && (name.length < 3 || !/^\d{4}-\d{2}-\d{2}$/.test(birthDate))) return json({ student: null });
-    const student = registration
-      ? await db.prepare(`SELECT s.*, c.name AS class_name, c.school_year FROM students s LEFT JOIN classes c ON c.id = s.class_id WHERE s.registration = ? LIMIT 1`).bind(registration).first()
-      : await db.prepare(`SELECT s.*, c.name AS class_name, c.school_year FROM students s LEFT JOIN classes c ON c.id = s.class_id WHERE lower(trim(s.name)) = lower(trim(?)) AND s.birth_date = ? LIMIT 1`).bind(name, birthDate).first();
-    return json({ student: student || null });
+    const params = new URL(request.url).searchParams; const name = String(params.get("name") || "").trim(); const birthDate = String(params.get("birth_date") || "").trim();
+    if (name.length < 3 || !/^\d{4}-\d{2}-\d{2}$/.test(birthDate)) return json({ student: null });
+    const student = await db.prepare(`SELECT s.*, c.name AS class_name, c.school_year FROM students s LEFT JOIN classes c ON c.id = s.class_id WHERE lower(trim(s.name)) = lower(trim(?)) AND s.birth_date = ? LIMIT 1`).bind(name, birthDate).first();
+    if (!student) return json({ student: null });
+    const { registration: _registration, ...safeStudent } = student;
+    return json({ student: safeStudent });
   }
 
   const enrollmentMatch = path.match(/^\/api\/enrollments\/(\d+)$/);
@@ -694,20 +694,20 @@ async function handleEnrollmentApi(request, db, path) {
       db.prepare(`SELECT * FROM enrollment_items WHERE enrollment_id = ? ORDER BY item_type, id`).bind(id),
       db.prepare(`SELECT h.*, u.name AS user_name FROM enrollment_history h LEFT JOIN users u ON u.id = h.user_id WHERE h.enrollment_id = ? ORDER BY h.created_at DESC`).bind(id),
     ]);
-    return json({ enrollment, items: items.results, history: history.results });
+    const { registration: _registration, ...safeEnrollment } = enrollment;
+    return json({ enrollment: safeEnrollment, items: items.results, history: history.results });
   }
 
   if ((path === "/api/enrollments" && request.method === "POST") || (enrollmentMatch && request.method === "PUT")) {
     const body = await readJson(request); const id = enrollmentMatch ? Number(enrollmentMatch[1]) : 0; const existing = id ? await db.prepare(`SELECT * FROM enrollments WHERE id = ?`).bind(id).first() : null;
     if (id && !existing) return json({ error: "Matrícula não encontrada." }, 404);
-    const registration = String(body.registration || existing?.registration || "").trim(); const studentName = String(body.studentName || "").trim(); const birthDate = String(body.birthDate || ""); const guardianName = String(body.guardianName || "").trim(); const guardianPhone = String(body.guardianPhone || "").trim(); const enrollmentDate = String(body.enrollmentDate || ""); const gradeId = Number(body.gradeId); const classId = Number(body.classId) || null; const notes = String(body.notes || "").trim(); const completing = body.status === "completed"; const now = Date.now();
-    if (registration.length < 2 || studentName.length < 3 || !/^\d{4}-\d{2}-\d{2}$/.test(birthDate) || guardianName.length < 3 || guardianPhone.length < 8 || !/^\d{4}-\d{2}-\d{2}$/.test(enrollmentDate) || !Number.isInteger(gradeId)) return json({ error: "Preencha matrícula, aluno, nascimento, série, responsável, telefone e data." }, 400);
+    const now = Date.now(); const registration = existing?.registration || `SYS-ENR-${now}-${randomHex(4)}`; const studentName = String(body.studentName || "").trim(); const birthDate = String(body.birthDate || ""); const guardianName = String(body.guardianName || "").trim(); const guardianPhone = String(body.guardianPhone || "").trim(); const enrollmentDate = String(body.enrollmentDate || ""); const gradeId = Number(body.gradeId); const classId = Number(body.classId) || null; const notes = String(body.notes || "").trim(); const completing = body.status === "completed";
+    if (studentName.length < 3 || !/^\d{4}-\d{2}-\d{2}$/.test(birthDate) || guardianName.length < 3 || guardianPhone.length < 8 || !/^\d{4}-\d{2}-\d{2}$/.test(enrollmentDate) || !Number.isInteger(gradeId)) return json({ error: "Preencha aluno, nascimento, série, responsável, telefone e data." }, 400);
     const grade = await db.prepare(`SELECT * FROM grades WHERE id = ?`).bind(gradeId).first(); if (!grade || grade.status !== "active") return json({ error: "Selecione uma série ativa." }, 400);
     const klass = classId ? await db.prepare(`SELECT * FROM classes WHERE id = ? AND status = 'active'`).bind(classId).first() : null; if (classId && !klass) return json({ error: "Selecione uma turma ativa." }, 400);
     const schoolYear = Number(klass?.school_year || body.schoolYear || enrollmentDate.slice(0, 4));
     if (!OFFICIAL_SCHOOL_YEARS.includes(schoolYear)) return json({ error: "Selecione o ano letivo 2026, 2027, 2028 ou 2029." }, 400);
-    const duplicate = await db.prepare(`SELECT id FROM enrollments WHERE registration = ? AND school_year = ? AND id != ? AND status != 'cancelled' LIMIT 1`).bind(registration, schoolYear, id || 0).first(); if (duplicate) return json({ error: "Este aluno já possui matrícula neste ano letivo." }, 409);
-    const studentExists = completing || existing?.status === "completed" ? await db.prepare(`SELECT * FROM students WHERE registration = ? OR (lower(trim(name)) = lower(trim(?)) AND birth_date = ?) ORDER BY CASE WHEN registration = ? THEN 0 ELSE 1 END LIMIT 1`).bind(registration, studentName, birthDate, registration).first() : null;
+    const studentExists = completing || existing?.status === "completed" ? await db.prepare(`SELECT * FROM students WHERE lower(trim(name)) = lower(trim(?)) AND birth_date = ? LIMIT 1`).bind(studentName, birthDate).first() : null;
     if (studentExists && existing?.student_id && Number(studentExists.id) !== Number(existing.student_id)) return json({ error: "Os dados informados pertencem a outro cadastro de aluno." }, 409);
     if (studentExists) { const sameYear = await db.prepare(`SELECT id FROM enrollments WHERE student_id = ? AND school_year = ? AND id != ? AND status != 'cancelled' LIMIT 1`).bind(studentExists.id, schoolYear, id || 0).first(); if (sameYear) return json({ error: "Este aluno já possui matrícula neste ano letivo." }, 409); }
     if (existing?.status === "completed") {
@@ -715,14 +715,14 @@ async function handleEnrollmentApi(request, db, path) {
         .bind(registration, studentName, birthDate, gradeId, classId, klass?.name || null, schoolYear, guardianName, guardianPhone, enrollmentDate, notes || null, auth.user.id, now, id).run();
       if (existing.student_id) {
         const current = await db.prepare(`SELECT s.class_id, c.school_year FROM students s LEFT JOIN classes c ON c.id = s.class_id WHERE s.id = ?`).bind(existing.student_id).first(); const canMoveCurrent = classId && Number(schoolYear) >= Number(current?.school_year || 0);
-        await db.prepare(`UPDATE students SET registration = ?, name = ?, birth_date = ?, guardian_name = ?, guardian_phone = ?, class_id = CASE WHEN ? THEN ? ELSE class_id END, updated_at = ? WHERE id = ?`).bind(registration, studentName, birthDate, guardianName, guardianPhone, canMoveCurrent ? 1 : 0, classId, now, existing.student_id).run();
+        await db.prepare(`UPDATE students SET name = ?, birth_date = ?, guardian_name = ?, guardian_phone = ?, class_id = CASE WHEN ? THEN ? ELSE class_id END, updated_at = ? WHERE id = ?`).bind(studentName, birthDate, guardianName, guardianPhone, canMoveCurrent ? 1 : 0, classId, now, existing.student_id).run();
         if (canMoveCurrent && Number(current?.class_id) !== classId) await db.batch([
           db.prepare(`UPDATE student_class_history SET result_status = 'transferred', left_at = ?, updated_at = ? WHERE student_id = ? AND class_id = ? AND left_at IS NULL`).bind(now, now, existing.student_id, current?.class_id),
           db.prepare(`INSERT OR IGNORE INTO student_class_history (student_id, class_id, school_year, grade_level_snapshot, class_name_snapshot, result_status, joined_at, promoted_by, created_at, updated_at) VALUES (?, ?, ?, ?, ?, 'active', ?, ?, ?, ?)`).bind(existing.student_id, classId, schoolYear, klass.grade_level, klass.name, now, auth.user.id, now, now),
         ]);
       }
       await db.prepare(`INSERT INTO enrollment_history (enrollment_id, user_id, action, details, created_at) VALUES (?, ?, 'updated', ?, ?)`).bind(id, auth.user.id, "Dados cadastrais atualizados; valores originais preservados", now).run();
-      await audit(db, auth.user.id, "enrollment_updated", id, `${registration} • ${studentName}`); return json({ ok: true, id, preservedPrices: true });
+      await audit(db, auth.user.id, "enrollment_updated", id, studentName); return json({ ok: true, id, preservedPrices: true });
     }
     const items = await pricedEnrollmentItems(db, gradeId, body.books, body.uniforms); const booksTotal = items.filter(item => item.type === "book").reduce((sum, item) => sum + item.subtotal, 0); const uniformRegularTotal = items.filter(item => item.type === "uniform" && item.category !== "physical_education").reduce((sum, item) => sum + item.subtotal, 0); const uniformPhysicalTotal = items.filter(item => item.type === "uniform" && item.category === "physical_education").reduce((sum, item) => sum + item.subtotal, 0); const uniformsTotal = uniformRegularTotal + uniformPhysicalTotal; const includeFirst = body.includeFirstMonthly ? 1 : 0; const initialTotal = Number(grade.enrollment_fee_cents) + booksTotal + uniformsTotal + (includeFirst ? Number(grade.monthly_fee_cents) : 0); const status = completing ? "completed" : "draft";
     let enrollmentId = id;
@@ -738,7 +738,7 @@ async function handleEnrollmentApi(request, db, path) {
     const operations = [db.prepare(`DELETE FROM enrollment_items WHERE enrollment_id = ?`).bind(enrollmentId)];
     items.forEach(item => operations.push(db.prepare(`INSERT INTO enrollment_items (enrollment_id, item_type, source_id, description, size, category, unit_price_cents, quantity, subtotal_cents) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)`).bind(enrollmentId, item.type, item.sourceId, item.description, item.size, item.category || null, item.unit, item.quantity, item.subtotal)));
     if (completing) items.filter(item => item.stockEnabled).forEach(item => operations.push(db.prepare(item.type === "book" ? `UPDATE books SET stock_quantity = stock_quantity - ?, updated_at = ? WHERE id = ? AND stock_quantity >= ?` : `UPDATE uniform_items SET stock_quantity = stock_quantity - ?, updated_at = ? WHERE id = ? AND stock_quantity >= ?`).bind(item.quantity, now, item.sourceId, item.quantity)));
-    operations.push(db.prepare(`INSERT INTO enrollment_history (enrollment_id, user_id, action, details, created_at) VALUES (?, ?, ?, ?, ?)`).bind(enrollmentId, auth.user.id, completing ? "completed" : (id ? "updated_draft" : "created_draft"), `${registration} • ${studentName}`, now));
+    operations.push(db.prepare(`INSERT INTO enrollment_history (enrollment_id, user_id, action, details, created_at) VALUES (?, ?, ?, ?, ?)`).bind(enrollmentId, auth.user.id, completing ? "completed" : (id ? "updated_draft" : "created_draft"), studentName, now));
     await db.batch(operations);
     if (completing) {
       let studentId = studentExists?.id || null;
@@ -747,12 +747,12 @@ async function handleEnrollmentApi(request, db, path) {
       } else {
         const currentClass = studentExists?.class_id ? await db.prepare(`SELECT school_year FROM classes WHERE id = ?`).bind(studentExists.class_id).first() : null; const canMoveCurrent = classId && Number(schoolYear) >= Number(currentClass?.school_year || 0);
         if (canMoveCurrent && Number(studentExists?.class_id) !== classId) await db.prepare(`UPDATE student_class_history SET result_status = 'transferred', left_at = ?, updated_at = ? WHERE student_id = ? AND class_id = ? AND left_at IS NULL`).bind(now, now, studentId, studentExists?.class_id).run();
-        await db.prepare(`UPDATE students SET registration = ?, name = ?, birth_date = ?, guardian_name = ?, guardian_phone = ?, class_id = CASE WHEN ? THEN ? ELSE class_id END, status = 'active', updated_at = ? WHERE id = ?`).bind(registration, studentName, birthDate, guardianName, guardianPhone, canMoveCurrent ? 1 : 0, classId, now, studentId).run();
+        await db.prepare(`UPDATE students SET name = ?, birth_date = ?, guardian_name = ?, guardian_phone = ?, class_id = CASE WHEN ? THEN ? ELSE class_id END, status = 'active', updated_at = ? WHERE id = ?`).bind(studentName, birthDate, guardianName, guardianPhone, canMoveCurrent ? 1 : 0, classId, now, studentId).run();
       }
       await db.prepare(`UPDATE enrollments SET student_id = ?, school_year = ? WHERE id = ?`).bind(studentId, schoolYear, enrollmentId).run();
       if (classId) await db.prepare(`INSERT OR IGNORE INTO student_class_history (student_id, class_id, school_year, grade_level_snapshot, class_name_snapshot, result_status, joined_at, promoted_by, created_at, updated_at) VALUES (?, ?, ?, ?, ?, 'active', ?, ?, ?, ?)`).bind(studentId, classId, schoolYear, klass.grade_level, klass.name, now, auth.user.id, now, now).run();
     }
-    await audit(db, auth.user.id, completing ? "enrollment_completed" : (id ? "enrollment_updated" : "enrollment_draft"), enrollmentId, `${registration} • ${studentName}`);
+    await audit(db, auth.user.id, completing ? "enrollment_completed" : (id ? "enrollment_updated" : "enrollment_draft"), enrollmentId, studentName);
     return json({ ok: true, id: enrollmentId, status }, id ? 200 : 201);
   }
 
@@ -1018,7 +1018,7 @@ async function handleApi(request, env, path) {
     await Promise.all([ensureAcademicData(db, auth.user.id), ensureDefaultGrades(db, auth.user.id)]);
     const [ruleResult, studentResult, classResult, historyResult] = await db.batch([
       db.prepare(`SELECT * FROM progression_rules ORDER BY id`),
-      db.prepare(`SELECT s.id, s.registration, s.name, s.birth_date, s.class_id, c.name AS class_name, c.grade_level, c.shift, c.school_year FROM students s JOIN classes c ON c.id = s.class_id WHERE s.status = 'active' ORDER BY c.school_year, c.name, s.name`),
+      db.prepare(`SELECT s.id, s.name, s.birth_date, s.class_id, c.name AS class_name, c.grade_level, c.shift, c.school_year FROM students s JOIN classes c ON c.id = s.class_id WHERE s.status = 'active' ORDER BY c.school_year, c.name, s.name`),
       db.prepare(`SELECT * FROM classes WHERE status = 'active' ORDER BY school_year, name`),
       db.prepare(`SELECT student_id, school_year FROM student_class_history`),
     ]);
@@ -1124,13 +1124,13 @@ async function handleApi(request, env, path) {
         : requestedYear
           ? db.prepare(`SELECT s.*, s.class_id AS current_class_id, h.id AS membership_id, h.class_id AS membership_class_id, h.result_status, h.left_at, c.name AS class_name, c.shift AS class_shift, h.school_year, CASE WHEN s.class_id = h.class_id THEN 1 ELSE 0 END AS is_current FROM student_class_history h JOIN students s ON s.id = h.student_id LEFT JOIN classes c ON c.id = h.class_id WHERE h.school_year = ? ORDER BY c.name, s.name`).bind(requestedYear)
           : db.prepare(`SELECT s.*, s.class_id AS current_class_id, h.id AS membership_id, h.class_id AS membership_class_id, h.result_status, h.left_at, c.name AS class_name, c.shift AS class_shift, h.school_year, CASE WHEN s.class_id = h.class_id THEN 1 ELSE 0 END AS is_current FROM student_class_history h JOIN students s ON s.id = h.student_id LEFT JOIN classes c ON c.id = h.class_id ORDER BY h.school_year DESC, c.name, s.name`);
-    const result = await statement.all(); return json({ students: result.results });
+    const result = await statement.all(); return json({ students: result.results.map(({ registration: _registration, ...student }) => student) });
   }
 
   if (path === "/api/students" && request.method === "POST") {
     const auth = await requireManager(request, db); if (auth.error) return auth.error;
-    const body = await readJson(request); const existingStudentId = Number(body.existingStudentId || 0); const registration = String(body.registration || "").trim(); const name = String(body.name || "").trim(); const birthDate = String(body.birthDate || "").trim(); const guardianName = String(body.guardianName || "").trim(); const guardianPhone = String(body.guardianPhone || "").trim(); const classId = Number(body.classId); const now = Date.now();
-    if ((!existingStudentId && (registration.length < 2 || name.length < 3)) || !Number.isInteger(classId) || classId < 1) return json({ error: "Informe matrícula, nome e turma do aluno." }, 400);
+    const body = await readJson(request); const existingStudentId = Number(body.existingStudentId || 0); const name = String(body.name || "").trim(); const birthDate = String(body.birthDate || "").trim(); const guardianName = String(body.guardianName || "").trim(); const guardianPhone = String(body.guardianPhone || "").trim(); const classId = Number(body.classId); const now = Date.now();
+    if ((!existingStudentId && name.length < 3) || !Number.isInteger(classId) || classId < 1) return json({ error: "Informe nome e turma do aluno." }, 400);
     const klass = await db.prepare(`SELECT * FROM classes WHERE id = ? AND status = 'active'`).bind(classId).first(); if (!klass) return json({ error: "Selecione uma turma ativa." }, 400);
     if (!OFFICIAL_SCHOOL_YEARS.includes(Number(klass.school_year))) return json({ error: "O ano letivo deve ser 2026, 2027, 2028 ou 2029." }, 400);
     if (existingStudentId) {
@@ -1144,12 +1144,13 @@ async function handleApi(request, env, path) {
       await ensureStudentEnrollment(db, auth.user, existing, klass, body.enrollmentNotes);
       const membership = await db.prepare(`SELECT * FROM student_class_history WHERE id = ?`).bind(linked.meta.last_row_id).first();
       await recordStudentChange(db, existingStudentId, membership.id, "year_linked", auth.user.id, null, studentSnapshot({ ...existing, class_id: Number(klass.school_year) >= Number(existing.current_year || 0) ? classId : existing.class_id }, membership));
-      await audit(db, auth.user.id, "student_year_linked", existingStudentId, `${existing.registration} • ${existing.name} • ${klass.school_year}`);
+      await audit(db, auth.user.id, "student_year_linked", existingStudentId, `${existing.name} • ${klass.school_year}`);
       return json({ ok: true, id: existingStudentId, membershipId: membership.id, linkedExisting: true }, 201);
     }
-    const sameStudent = birthDate ? await db.prepare(`SELECT id, registration FROM students WHERE lower(trim(name)) = lower(trim(?)) AND birth_date = ? LIMIT 1`).bind(name, birthDate).first() : null;
-    if (sameStudent) return json({ error: `Este aluno já está cadastrado com a matrícula ${sameStudent.registration}. Edite o cadastro existente ou faça a nova matrícula por ele.` }, 409);
+    const sameStudent = birthDate ? await db.prepare(`SELECT id FROM students WHERE lower(trim(name)) = lower(trim(?)) AND birth_date = ? LIMIT 1`).bind(name, birthDate).first() : null;
+    if (sameStudent) return json({ error: "Este aluno já está cadastrado. Edite o cadastro existente ou crie o novo vínculo anual por ele." }, 409);
     try {
+      const registration = `SYS-${now}-${randomHex(4)}`;
       const result = await db.prepare(`INSERT INTO students (registration, name, birth_date, mother_name, father_name, guardian_name, guardian_phone, guardian_email, address, enrollment_notes, class_id, status, created_by, updated_by, created_at, updated_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'active', ?, ?, ?, ?)`)
         .bind(registration, name, birthDate || null, String(body.motherName || "").trim() || null, String(body.fatherName || "").trim() || null, guardianName || null, guardianPhone || null, String(body.guardianEmail || "").trim() || null, String(body.address || "").trim() || null, String(body.enrollmentNotes || "").trim() || null, classId, auth.user.id, auth.user.id, now, now).run();
       const membershipResult = await db.prepare(`INSERT INTO student_class_history (student_id, class_id, school_year, grade_level_snapshot, class_name_snapshot, result_status, joined_at, promoted_by, created_at, updated_at) VALUES (?, ?, ?, ?, ?, 'active', ?, ?, ?, ?)`)
@@ -1157,9 +1158,9 @@ async function handleApi(request, env, path) {
       const saved = await db.prepare(`SELECT * FROM students WHERE id = ?`).bind(result.meta.last_row_id).first(); const membership = await db.prepare(`SELECT * FROM student_class_history WHERE id = ?`).bind(membershipResult.meta.last_row_id).first();
       await ensureStudentEnrollment(db, auth.user, saved, klass, body.enrollmentNotes);
       await recordStudentChange(db, saved.id, membership.id, "created", auth.user.id, null, studentSnapshot(saved, membership));
-      await audit(db, auth.user.id, "student_created", result.meta.last_row_id, `${registration} • ${name}`); return json({ ok: true, id: result.meta.last_row_id }, 201);
+      await audit(db, auth.user.id, "student_created", result.meta.last_row_id, name); return json({ ok: true, id: result.meta.last_row_id }, 201);
     } catch (error) {
-      if (String(error).includes("UNIQUE")) return json({ error: "Essa matrícula já está cadastrada." }, 409);
+      if (String(error).includes("UNIQUE")) return json({ error: "Não foi possível criar o cadastro porque já existe um identificador interno igual." }, 409);
       throw error;
     }
   }
@@ -1167,8 +1168,8 @@ async function handleApi(request, env, path) {
   const studentMatch = path.match(/^\/api\/students\/(\d+)$/);
   if (studentMatch && request.method === "PUT") {
     const auth = await requireManager(request, db); if (auth.error) return auth.error;
-    const id = Number(studentMatch[1]); const body = await readJson(request); const registration = String(body.registration || "").trim(); const name = String(body.name || "").trim(); const classId = Number(body.classId); const requestedMembershipId = Number(body.membershipId || 0);
-    if (registration.length < 2 || name.length < 3 || !Number.isInteger(classId) || classId < 1) return json({ error: "Informe matrícula, nome e turma do aluno." }, 400);
+    const id = Number(studentMatch[1]); const body = await readJson(request); const name = String(body.name || "").trim(); const classId = Number(body.classId); const requestedMembershipId = Number(body.membershipId || 0);
+    if (name.length < 3 || !Number.isInteger(classId) || classId < 1) return json({ error: "Informe nome e turma do aluno." }, 400);
     const [existing, targetClass] = await Promise.all([
       db.prepare(`SELECT * FROM students WHERE id = ?`).bind(id).first(),
       db.prepare(`SELECT * FROM classes WHERE id = ? AND status = 'active'`).bind(classId).first(),
@@ -1188,28 +1189,28 @@ async function handleApi(request, env, path) {
       const before = studentSnapshot(existing, membership), now = Date.now();
       const latestOther = await db.prepare(`SELECT h.class_id, h.school_year FROM student_class_history h WHERE h.student_id = ? AND h.id != ? ORDER BY h.school_year DESC, h.id DESC LIMIT 1`).bind(id, membership.id).first();
       const currentClassId = Number(targetClass.school_year) >= Number(latestOther?.school_year || 0) ? classId : Number(latestOther.class_id);
-      const result = await db.prepare(`UPDATE students SET registration = ?, name = ?, birth_date = ?, mother_name = ?, father_name = ?, guardian_name = ?, guardian_phone = ?, guardian_email = ?, address = ?, enrollment_notes = ?, class_id = ?, status = ?, updated_by = ?, updated_at = ? WHERE id = ?`)
-        .bind(registration, name, String(body.birthDate || "").trim() || null, String(body.motherName || "").trim() || null, String(body.fatherName || "").trim() || null, String(body.guardianName || "").trim() || null, String(body.guardianPhone || "").trim() || null, String(body.guardianEmail || "").trim() || null, String(body.address || "").trim() || null, String(body.enrollmentNotes || "").trim() || null, currentClassId, body.status === "inactive" ? "inactive" : "active", auth.user.id, now, id).run();
+      const result = await db.prepare(`UPDATE students SET name = ?, birth_date = ?, mother_name = ?, father_name = ?, guardian_name = ?, guardian_phone = ?, guardian_email = ?, address = ?, enrollment_notes = ?, class_id = ?, status = ?, updated_by = ?, updated_at = ? WHERE id = ?`)
+        .bind(name, String(body.birthDate || "").trim() || null, String(body.motherName || "").trim() || null, String(body.fatherName || "").trim() || null, String(body.guardianName || "").trim() || null, String(body.guardianPhone || "").trim() || null, String(body.guardianEmail || "").trim() || null, String(body.address || "").trim() || null, String(body.enrollmentNotes || "").trim() || null, currentClassId, body.status === "inactive" ? "inactive" : "active", auth.user.id, now, id).run();
       if (!result.meta.changes) return json({ error: "Aluno não encontrado." }, 404);
       await db.prepare(`UPDATE student_class_history SET class_id = ?, school_year = ?, grade_level_snapshot = ?, class_name_snapshot = ?, updated_at = ? WHERE id = ?`).bind(classId, targetClass.school_year, targetClass.grade_level, targetClass.name, now, membership.id).run();
-      await db.prepare(`UPDATE enrollments SET registration = ?, student_name = ?, birth_date = ?, guardian_name = ?, guardian_phone = ?, updated_by = ?, updated_at = ? WHERE student_id = ?`).bind(registration, name, String(body.birthDate || "").trim(), String(body.guardianName || "").trim(), String(body.guardianPhone || "").trim(), auth.user.id, now, id).run();
+      await db.prepare(`UPDATE enrollments SET student_name = ?, birth_date = ?, guardian_name = ?, guardian_phone = ?, updated_by = ?, updated_at = ? WHERE student_id = ?`).bind(name, String(body.birthDate || "").trim(), String(body.guardianName || "").trim(), String(body.guardianPhone || "").trim(), auth.user.id, now, id).run();
       const enrollment = await db.prepare(`SELECT id FROM enrollments WHERE student_id = ? AND school_year = ? AND status != 'cancelled' LIMIT 1`).bind(id, membership.school_year).first();
       const grade = await gradeForClass(db, targetClass, auth.user.id);
       if (enrollment && grade) await db.prepare(`UPDATE enrollments SET grade_id = ?, grade_name_snapshot = ?, class_id = ?, class_name_snapshot = ?, school_year = ?, notes = COALESCE(?, notes), updated_by = ?, updated_at = ? WHERE id = ?`).bind(grade.id, grade.name, classId, targetClass.name, targetClass.school_year, String(body.enrollmentNotes || "").trim() || null, auth.user.id, now, enrollment.id).run();
       const saved = await db.prepare(`SELECT * FROM students WHERE id = ?`).bind(id).first(); const savedMembership = await db.prepare(`SELECT * FROM student_class_history WHERE id = ?`).bind(membership.id).first();
       if (!enrollment) await ensureStudentEnrollment(db, auth.user, saved, targetClass, body.enrollmentNotes);
       await recordStudentChange(db, id, membership.id, "updated", auth.user.id, before, studentSnapshot(saved, savedMembership));
-      await audit(db, auth.user.id, "student_updated", id, `${registration} • ${name}`); return json({ ok: true });
+      await audit(db, auth.user.id, "student_updated", id, name); return json({ ok: true });
     } catch (error) {
-      if (String(error).includes("UNIQUE")) return json({ error: "Essa matrícula já está cadastrada." }, 409);
+      if (String(error).includes("UNIQUE")) return json({ error: "Não foi possível concluir a atualização por conflito de identificador interno." }, 409);
       throw error;
     }
   }
 
   if (studentMatch && request.method === "DELETE") {
     const auth = await requireManager(request, db); if (auth.error) return auth.error;
-    const id = Number(studentMatch[1]); const existing = await db.prepare(`SELECT registration, name FROM students WHERE id = ?`).bind(id).first(); if (!existing) return json({ error: "Aluno não encontrado." }, 404);
-    await db.prepare(`UPDATE students SET status = 'inactive', updated_by = ?, updated_at = ? WHERE id = ?`).bind(auth.user.id, Date.now(), id).run(); await audit(db, auth.user.id, "student_inactivated", id, `${existing.registration} • ${existing.name} • histórico preservado`); return json({ ok: true, deactivated: true });
+    const id = Number(studentMatch[1]); const existing = await db.prepare(`SELECT name FROM students WHERE id = ?`).bind(id).first(); if (!existing) return json({ error: "Aluno não encontrado." }, 404);
+    await db.prepare(`UPDATE students SET status = 'inactive', updated_by = ?, updated_at = ? WHERE id = ?`).bind(auth.user.id, Date.now(), id).run(); await audit(db, auth.user.id, "student_inactivated", id, `${existing.name} • histórico preservado`); return json({ ok: true, deactivated: true });
   }
 
   const studentHistoryMatch = path.match(/^\/api\/students\/(\d+)\/history$/);
@@ -1222,7 +1223,9 @@ async function handleApi(request, env, path) {
       db.prepare(`SELECT h.*, u.name AS promoted_by_name FROM student_class_history h LEFT JOIN users u ON u.id = h.promoted_by WHERE h.student_id = ? ORDER BY h.school_year DESC, h.joined_at DESC`).bind(id),
       db.prepare(`SELECT h.*, u.name AS actor_name FROM student_change_history h LEFT JOIN users u ON u.id = h.actor_user_id WHERE h.student_id = ? ORDER BY h.created_at DESC, h.id DESC`).bind(id),
     ]);
-    return json({ student, history: history.results, changes: changes.results.map(item => ({ ...item, before_data: item.before_json ? JSON.parse(item.before_json) : null, after_data: item.after_json ? JSON.parse(item.after_json) : null })) });
+    const { registration: _registration, ...safeStudent } = student;
+    const withoutRegistration = value => value && typeof value === "object" ? Object.fromEntries(Object.entries(value).filter(([key]) => key !== "registration").map(([key, item]) => [key, withoutRegistration(item)])) : value;
+    return json({ student: safeStudent, history: history.results, changes: changes.results.map(item => ({ ...item, before_data: withoutRegistration(item.before_json ? JSON.parse(item.before_json) : null), after_data: withoutRegistration(item.after_json ? JSON.parse(item.after_json) : null) })) });
   }
 
   const studentPromoteMatch = path.match(/^\/api\/students\/(\d+)\/promote$/);
@@ -1325,7 +1328,7 @@ async function handleApi(request, env, path) {
     const subjectId = auth.user.role === "Professor" && auth.user.assignment?.education_stage === "Ensino Fundamental" ? Number(auth.user.assignment.subject_id) : null;
     const scopeError = teacherScopeViolation(auth.user, classId, subjectId, "attendance"); if (scopeError) return json({ error: scopeError }, 403);
     const scopeKey = subjectId ? `subject:${subjectId}` : "class";
-    const result = await db.prepare(`SELECT s.id AS student_id, s.registration, s.name, COALESCE(a.status, 'present') AS status, COALESCE(a.notes, '') AS notes FROM students s LEFT JOIN attendance_records a ON a.student_id = s.id AND a.attendance_date = ? AND a.scope_key = ? WHERE s.class_id = ? AND s.status = 'active' ORDER BY s.name`).bind(date, scopeKey, classId).all();
+    const result = await db.prepare(`SELECT s.id AS student_id, s.name, COALESCE(a.status, 'present') AS status, COALESCE(a.notes, '') AS notes FROM students s LEFT JOIN attendance_records a ON a.student_id = s.id AND a.attendance_date = ? AND a.scope_key = ? WHERE s.class_id = ? AND s.status = 'active' ORDER BY s.name`).bind(date, scopeKey, classId).all();
     return json({ records: result.results, subjectId, scopeKey });
   }
 
@@ -1367,8 +1370,8 @@ async function handleApi(request, env, path) {
     const [distributionResult, classResult, riskResult, studentResult, trendResult, filterClassResult, filterSubjectResult, filterYearResult] = await db.batch([
       prepared(`SELECT a.status, COUNT(*) AS total FROM attendance_records a ${filterSql} GROUP BY a.status`),
       prepared(`SELECT c.id, c.name, c.school_year, COUNT(DISTINCT a.student_id) AS student_count, COUNT(a.id) AS record_count, SUM(CASE WHEN a.status IN ('present','late') THEN 1 ELSE 0 END) AS attended, SUM(CASE WHEN a.status = 'absent' THEN 1 ELSE 0 END) AS absences FROM attendance_records a JOIN classes c ON c.id = a.class_id ${filterSql} GROUP BY c.id, c.name, c.school_year ORDER BY CAST(SUM(CASE WHEN a.status IN ('present','late') THEN 1 ELSE 0 END) AS REAL) / COUNT(a.id) DESC, c.name`),
-      prepared(`SELECT s.id, s.name, s.registration, c.name AS class_name, c.school_year, COALESCE(sub.name, 'Geral da turma') AS subject_name, COUNT(a.id) AS record_count, SUM(CASE WHEN a.status IN ('present','late') THEN 1 ELSE 0 END) AS attended, SUM(CASE WHEN a.status = 'absent' THEN 1 ELSE 0 END) AS absences FROM attendance_records a JOIN students s ON s.id = a.student_id JOIN classes c ON c.id = a.class_id LEFT JOIN subjects sub ON sub.id = a.subject_id ${filterSql} GROUP BY s.id, s.name, s.registration, c.name, c.school_year, sub.name HAVING COUNT(a.id) > 0 AND CAST(SUM(CASE WHEN a.status IN ('present','late') THEN 1 ELSE 0 END) AS REAL) / COUNT(a.id) < 0.85 ORDER BY CAST(SUM(CASE WHEN a.status IN ('present','late') THEN 1 ELSE 0 END) AS REAL) / COUNT(a.id), s.name LIMIT 100`),
-      prepared(`SELECT s.id, s.name, s.registration, c.name AS class_name, c.school_year, COALESCE(sub.name, 'Geral da turma') AS subject_name, COUNT(a.id) AS record_count, SUM(CASE WHEN a.status IN ('present','late') THEN 1 ELSE 0 END) AS attended, SUM(CASE WHEN a.status = 'absent' THEN 1 ELSE 0 END) AS absences, SUM(CASE WHEN a.status = 'justified' THEN 1 ELSE 0 END) AS justified FROM attendance_records a JOIN students s ON s.id = a.student_id JOIN classes c ON c.id = a.class_id LEFT JOIN subjects sub ON sub.id = a.subject_id ${filterSql} GROUP BY s.id, s.name, s.registration, c.name, c.school_year, sub.name ORDER BY c.name, s.name`),
+      prepared(`SELECT s.id, s.name, c.name AS class_name, c.school_year, COALESCE(sub.name, 'Geral da turma') AS subject_name, COUNT(a.id) AS record_count, SUM(CASE WHEN a.status IN ('present','late') THEN 1 ELSE 0 END) AS attended, SUM(CASE WHEN a.status = 'absent' THEN 1 ELSE 0 END) AS absences FROM attendance_records a JOIN students s ON s.id = a.student_id JOIN classes c ON c.id = a.class_id LEFT JOIN subjects sub ON sub.id = a.subject_id ${filterSql} GROUP BY s.id, s.name, c.name, c.school_year, sub.name HAVING COUNT(a.id) > 0 AND CAST(SUM(CASE WHEN a.status IN ('present','late') THEN 1 ELSE 0 END) AS REAL) / COUNT(a.id) < 0.85 ORDER BY CAST(SUM(CASE WHEN a.status IN ('present','late') THEN 1 ELSE 0 END) AS REAL) / COUNT(a.id), s.name LIMIT 100`),
+      prepared(`SELECT s.id, s.name, c.name AS class_name, c.school_year, COALESCE(sub.name, 'Geral da turma') AS subject_name, COUNT(a.id) AS record_count, SUM(CASE WHEN a.status IN ('present','late') THEN 1 ELSE 0 END) AS attended, SUM(CASE WHEN a.status = 'absent' THEN 1 ELSE 0 END) AS absences, SUM(CASE WHEN a.status = 'justified' THEN 1 ELSE 0 END) AS justified FROM attendance_records a JOIN students s ON s.id = a.student_id JOIN classes c ON c.id = a.class_id LEFT JOIN subjects sub ON sub.id = a.subject_id ${filterSql} GROUP BY s.id, s.name, c.name, c.school_year, sub.name ORDER BY c.name, s.name`),
       prepared(`SELECT a.attendance_date AS date, COUNT(*) AS total, SUM(CASE WHEN a.status IN ('present','late') THEN 1 ELSE 0 END) AS attended FROM attendance_records a ${filterSql} GROUP BY a.attendance_date ORDER BY a.attendance_date`),
       db.prepare(`SELECT id, name, school_year FROM classes WHERE status = 'active' ORDER BY school_year DESC, name`),
       db.prepare(`SELECT id, name FROM subjects WHERE status = 'active' ORDER BY name`),
