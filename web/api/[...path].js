@@ -981,14 +981,15 @@ async function handleStudents(req, res, path) {
   }
   if (!MANAGER_ROLES.has(user.role)) return json(res, 403, { error: 'Somente a Gestão Escolar pode alterar cadastros de alunos.' });
   if (path === '/api/students' && req.method === 'POST') {
-    const input = await body(req), classId = Number(input.classId), requestedYear = Number(input.schoolYear);
+    const input = await body(req), classId = Number(input.classId);
     const klass = context.classes.find(item => Number(item.id) === classId && item.status !== 'inactive'), schoolYear = Number(klass?.school_year);
-    if (!klass || !Number.isInteger(schoolYear)) return json(res, 400, { error: 'Selecione uma turma ativa com ano letivo cadastrado.' });
-    if (requestedYear && requestedYear !== schoolYear) return json(res, 400, { error: `A turma selecionada pertence ao ano letivo ${schoolYear}. Atualize a seleção e tente novamente.` });
+    if (!klass) return json(res, 400, { error: 'Selecione uma turma ativa para concluir o cadastro.' });
+    if (!OFFICIAL_SCHOOL_YEARS.includes(schoolYear)) return json(res, 400, { error: 'A turma selecionada precisa estar vinculada a 2026, 2027, 2028 ou 2029.' });
     const now = Date.now(), existingId = Number(input.existingStudentId);
     const client = await db.connect();
     try {
       await client.query('BEGIN');
+      await client.query('SELECT pg_advisory_xact_lock($1)', [2026120102]);
       if (existingId) {
         const found = await client.query('SELECT * FROM crescer_students WHERE id=$1', [existingId]);
         if (!found.rowCount) throw Object.assign(new Error('Aluno existente não encontrado.'), { status: 404 });
@@ -1001,7 +1002,7 @@ async function handleStudents(req, res, path) {
         await createAnnualEnrollment(client, existingId, membershipId, classId, schoolYear, now);
         await recordStudentHistory(client, existingId, membershipId, 'year_linked', user, null, { class_id: classId, school_year: schoolYear });
         await client.query('COMMIT');
-        return json(res, 201, { ok: true, id: existingId, membershipId });
+        return json(res, 201, { ok: true, saved: true, id: existingId, membershipId, classId, schoolYear });
       }
       const name = text(input.name, 500), motherName = text(input.motherName, 500), fatherName = text(input.fatherName, 500), guardianPhone = text(input.guardianPhone, 120);
       if (!name || !motherName || !fatherName || !guardianPhone) throw Object.assign(new Error('Informe o nome do aluno, o nome do pai, o nome da mãe e o telefone para contato.'), { status: 400 });
@@ -1013,7 +1014,7 @@ async function handleStudents(req, res, path) {
       await createAnnualEnrollment(client, studentId, membershipId, classId, schoolYear, now);
       await recordStudentHistory(client, studentId, membershipId, 'created', user, null, { name, class_id: classId, school_year: schoolYear });
       await client.query('COMMIT');
-      return json(res, 201, { ok: true, id: studentId, membershipId });
+      return json(res, 201, { ok: true, saved: true, id: studentId, membershipId, classId, schoolYear });
     } catch (error) { await client.query('ROLLBACK'); if (error?.code === '23505') error = Object.assign(new Error('Já existe um aluno com estes dados.'), { status: 409 }); throw error; } finally { client.release(); }
   }
   const match = path.match(/^\/api\/students\/(\d+)$/);
@@ -1025,16 +1026,17 @@ async function handleStudents(req, res, path) {
     return json(res, 200, { ok: true });
   }
   if (req.method !== 'PUT') return null;
-  const input = await body(req), membershipId = Number(input.membershipId), classId = Number(input.classId), requestedYear = Number(input.schoolYear);
+  const input = await body(req), membershipId = Number(input.membershipId), classId = Number(input.classId);
   const klass = context.classes.find(item => Number(item.id) === classId && item.status !== 'inactive'), schoolYear = Number(klass?.school_year);
-  if (!klass || !Number.isInteger(schoolYear)) return json(res, 400, { error: 'Selecione uma turma ativa com ano letivo cadastrado.' });
-  if (requestedYear && requestedYear !== schoolYear) return json(res, 400, { error: `A turma selecionada pertence ao ano letivo ${schoolYear}. Atualize a seleção e tente novamente.` });
+  if (!klass) return json(res, 400, { error: 'Selecione uma turma ativa para concluir o cadastro.' });
+  if (!OFFICIAL_SCHOOL_YEARS.includes(schoolYear)) return json(res, 400, { error: 'A turma selecionada precisa estar vinculada a 2026, 2027, 2028 ou 2029.' });
   const before = await db.query('SELECT s.*,m.class_id,m.school_year,m.id AS membership_id FROM crescer_students s JOIN crescer_student_memberships m ON m.student_id=s.id WHERE s.id=$1 AND m.id=$2', [studentId, membershipId]);
   if (!before.rowCount) return json(res, 404, { error: 'Aluno ou vínculo anual não encontrado.' });
   const now = Date.now();
   const client = await db.connect();
   try {
     await client.query('BEGIN');
+    await client.query('SELECT pg_advisory_xact_lock($1)', [2026120102]);
     const name = text(input.name,500), motherName = text(input.motherName,500), fatherName = text(input.fatherName,500), guardianPhone = text(input.guardianPhone,120);
     if (!name || !motherName || !fatherName || !guardianPhone) throw Object.assign(new Error('Informe o nome do aluno, o nome do pai, o nome da mãe e o telefone para contato.'), { status: 400 });
     await client.query(`UPDATE crescer_students SET name=$1,guardian_name=$2,guardian_phone=$3,mother_name=$4,father_name=$5,updated_by=$6,updated_at=$7 WHERE id=$8`, [name, motherName || fatherName, guardianPhone, motherName, fatherName, Number(user.id), now, studentId]);
@@ -1045,7 +1047,7 @@ async function handleStudents(req, res, path) {
     const after = { ...input, id: studentId, membership_id: membershipId, class_id: classId, school_year: schoolYear };
     await recordStudentHistory(client, studentId, membershipId, 'updated', user, before.rows[0], after);
     await client.query('COMMIT');
-    return json(res, 200, { ok: true, id: studentId, membershipId });
+    return json(res, 200, { ok: true, saved: true, id: studentId, membershipId, classId, schoolYear });
   } catch (error) { await client.query('ROLLBACK'); if (error?.code === '23505') error = Object.assign(new Error('Já existe um aluno ou vínculo com estes dados.'), { status: 409 }); throw error; } finally { client.release(); }
 }
 

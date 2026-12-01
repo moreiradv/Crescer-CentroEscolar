@@ -9,7 +9,7 @@
   <link rel="preconnect" href="https://fonts.googleapis.com" />
   <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin />
   <link href="https://fonts.googleapis.com/css2?family=DM+Sans:wght@400;500;600;700&family=Manrope:wght@600;700;800&display=swap" rel="stylesheet" />
-  <link rel="stylesheet" href="./styles.css?v=20261119-students1" />
+  <link rel="stylesheet" href="./styles.css?v=20261201-students2" />
 </head>
 <body>
   <div class="login-screen" id="loginScreen">
@@ -158,7 +158,7 @@
         <section class="page-head"><div><p class="eyebrow">Estrutura acadêmica</p><h1>Turmas e alunos</h1><p>Crie turmas e vincule os alunos que aparecerão na frequência.</p></div><div class="head-actions"><button class="secondary-btn" id="newStudentBtn">＋ Novo aluno</button><button class="primary-btn" id="newClassBtn">＋ Nova turma</button></div></section>
         <section class="school-year-folders" id="schoolYearFolders" aria-label="Pastas dos anos letivos"></section>
         <section class="class-grid" id="classCards"><article class="panel empty-state">Nenhuma turma cadastrada.</article></section>
-        <section class="panel data-panel"><div class="table-head"><div><h2>Alunos por ano letivo</h2><p><span id="studentCount">0</span> cadastros únicos no banco</p></div><div class="head-actions"><label class="inline-filter">Ano<select id="studentYearFilter"><option value="">Todos os anos</option></select></label><label class="inline-filter">Turma<select id="studentClassFilter"><option value="">Todas as turmas</option></select></label></div></div><div class="table-wrap"><table><thead><tr><th>Ano</th><th>Aluno</th><th>Turma</th><th>Nascimento</th><th>Responsável</th><th>Contato</th><th>Ações</th></tr></thead><tbody id="studentTable"></tbody></table></div></section>
+        <section class="panel data-panel"><div class="table-head"><div><h2>Alunos por ano letivo</h2><p><span id="studentCount">0</span> cadastros únicos no banco</p></div><div class="head-actions"><label class="inline-filter">Ano<select id="studentYearFilter"><option value="">Todos os anos</option></select></label><label class="inline-filter">Turma<select id="studentClassFilter"><option value="">Todas as turmas</option></select></label></div></div><div class="table-wrap"><table><thead><tr><th>Ano</th><th>Aluno</th><th>Turma</th><th>Responsáveis</th><th>Contato</th><th>Ações</th></tr></thead><tbody id="studentTable"></tbody></table></div></section>
       </div>
 
       <div class="page" id="page-progressao">
@@ -324,9 +324,9 @@
       <div class="modal-head"><div><span class="soft-label" id="studentModalLabel">Novo aluno</span><h2 id="studentModalTitle">Matricular aluno</h2><p>Cadastro pessoal único com histórico organizado por ano letivo.</p></div><button class="modal-close" value="cancel" aria-label="Fechar">×</button></div>
       <input type="hidden" id="studentId" /><input type="hidden" id="studentMembershipId" />
       <div class="form-grid">
-        <label class="full" id="existingStudentWrap">Aluno já cadastrado (opcional)<select id="studentExisting"><option value="">Cadastrar uma pessoa nova</option></select><small>Use esta opção para criar somente o vínculo de um novo ano, sem duplicar o aluno.</small></label>
-        <label>Ano letivo<select id="studentYear" required></select></label><label>Turma / série<select id="studentClass" required><option value="">Selecione uma turma</option></select></label>
-        <label>Nome completo<input id="studentName" placeholder="Nome completo do aluno" required /></label><label>Etapa de ensino<input id="studentStage" readonly placeholder="Automática pela turma" /></label>
+        <label class="full">Nome completo<input id="studentName" placeholder="Nome completo do aluno" required /></label>
+        <label>Ano letivo<select id="studentYear" required></select></label><label>Etapa de ensino<input id="studentStage" readonly required placeholder="Definida pela turma" /></label>
+        <label class="full">Turma<select id="studentClass" required><option value="">Selecione uma turma</option></select></label>
         <label>Nome do pai<input id="studentFather" placeholder="Nome completo" required /></label><label>Nome da mãe<input id="studentMother" placeholder="Nome completo" required /></label>
         <label class="full">Telefone para contato<input id="studentPhone" type="tel" placeholder="(00) 00000-0000" required /></label>
       </div>
@@ -411,7 +411,7 @@
   </dialog>
 
   <div class="toast" id="toast"><span>✓</span><div><strong>Registro salvo</strong><p>As informações foram atualizadas.</p></div></div>
-  <script src="./app.js?v=20261201-cadastro-aluno1"></script>
+  <script src="./app.js?v=20261201-students2"></script>
   <script src="./enrollments.js?v=20261130-sem-matricula1"></script>
   <script src="https://cdn.jsdelivr.net/npm/jspdf@2.5.2/dist/jspdf.umd.min.js"></script>
   <script src="https://cdn.jsdelivr.net/npm/docx@8.5.0/build/index.umd.js"></script>
