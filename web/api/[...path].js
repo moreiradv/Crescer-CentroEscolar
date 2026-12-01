@@ -367,7 +367,7 @@ async function recoverMissingStudentLinks(db) {
     await client.query(`INSERT INTO crescer_student_change_history
       (student_id,membership_id,action,actor_user_id,actor_name,before_data,after_data,created_at)
       SELECT item.student_id,item.id,'recovered_membership',NULL,'Recuperacao segura EduClass',NULL,
-             jsonb_build_object('class_id',item.class_id,'school_year',item.school_year,'backup_id',$2),$3
+             jsonb_build_object('class_id',item.class_id,'school_year',item.school_year,'backup_id',$2::bigint),$3::bigint
       FROM jsonb_to_recordset($1::jsonb) AS item(id bigint,student_id bigint,class_id bigint,school_year integer)`, [JSON.stringify(newMemberships), backupId, now]);
     const remaining = await client.query(`SELECT count(*)::int AS total
       FROM crescer_students s
