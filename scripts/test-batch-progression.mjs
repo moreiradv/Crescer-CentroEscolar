@@ -3,6 +3,7 @@ import { readFileSync } from 'node:fs';
 
 const api = readFileSync(new URL('../web/api/[...path].js', import.meta.url), 'utf8');
 const ui = readFileSync(new URL('../web/progressions.js', import.meta.url), 'utf8');
+const vercelRoute = readFileSync(new URL('../web/api/progressions/batch.js', import.meta.url), 'utf8');
 
 assert.match(api, /path === '\/api\/progressions\/batch'/, 'A rota transacional de progressão em lote deve existir.');
 assert.match(api, /await client\.query\('BEGIN'\)/, 'A progressão deve iniciar uma transação.');
@@ -17,5 +18,6 @@ assert.doesNotMatch(api.slice(api.indexOf('async function executeProgressionBatc
 assert.match(ui, /Transferir turma completa/, 'A interface deve oferecer progressão da turma completa.');
 assert.match(ui, /\/api\/progressions\/batch/, 'A interface deve usar a rota única de lote.');
 assert.doesNotMatch(ui, /for\s*\([^)]*\)\s*\{[^}]*\/api\/progressions\/confirm/s, 'A interface não pode confirmar aluno por aluno.');
+assert.match(vercelRoute, /\['progressions', 'batch'\]/, 'A Vercel deve publicar uma função explícita para a sub-rota de lote.');
 
 console.log('batch-progression: operação única, transacional, idempotente e preservação de histórico validadas');
