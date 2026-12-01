@@ -22,6 +22,7 @@ const MANAGER_ONLY_ROUTES = [
 
 let pool;
 let schemaPromise;
+let studentIntegrityPromise;
 
 function database() {
   const connectionString = process.env.DATABASE_URL_POOLED || process.env.DATABASE_URL;
@@ -254,9 +255,135 @@ export async function ensureSchema() {
     );
     ALTER TABLE crescer_enrollment_snapshots ADD COLUMN IF NOT EXISTS detail_payload JSONB;
     CREATE INDEX IF NOT EXISTS crescer_enrollment_snapshots_student_idx ON crescer_enrollment_snapshots (student_key,school_year);
+    CREATE TABLE IF NOT EXISTS crescer_recovery_backups (
+      id BIGSERIAL PRIMARY KEY,
+      reason TEXT NOT NULL,
+      created_at BIGINT NOT NULL,
+      students_count INTEGER NOT NULL,
+      memberships_count INTEGER NOT NULL,
+      annual_enrollments_count INTEGER NOT NULL,
+      classes_count INTEGER NOT NULL,
+      agendas_count INTEGER NOT NULL,
+      attendance_count INTEGER NOT NULL
+    );
+    CREATE TABLE IF NOT EXISTS crescer_recovery_backup_rows (
+      backup_id BIGINT NOT NULL REFERENCES crescer_recovery_backups(id) ON DELETE RESTRICT,
+      source_table TEXT NOT NULL,
+      row_key TEXT NOT NULL,
+      payload JSONB NOT NULL,
+      PRIMARY KEY (backup_id,source_table,row_key)
+    );
   `).catch(error => { schemaPromise = null; throw error; });
   await schemaPromise;
+  if (!studentIntegrityPromise) {
+    studentIntegrityPromise = recoverMissingStudentLinks(db).finally(() => { studentIntegrityPromise = null; });
+  }
+  await studentIntegrityPromise;
   return db;
+}
+
+async function recoverMissingStudentLinks(db) {
+  const client = await db.connect();
+  const now = Date.now();
+  try {
+    await client.query('BEGIN');
+    await client.query('SELECT pg_advisory_xact_lock($1)', [2026120101]);
+    const missing = await client.query(`
+      SELECT s.id AS student_id,s.current_class_id AS class_id,(c.payload->>'school_year')::integer AS school_year
+      FROM crescer_students s
+      JOIN crescer_academic_classes c ON c.id=s.current_class_id
+      LEFT JOIN crescer_student_memberships m
+        ON m.student_id=s.id AND m.school_year=(c.payload->>'school_year')::integer
+      WHERE s.status='active'
+        AND s.current_class_id IS NOT NULL
+        AND c.payload->>'school_year' ~ '^\\d{4}$'
+        AND (c.payload->>'school_year')::integer = ANY($1::int[])
+        AND m.id IS NULL
+      ORDER BY s.id
+      FOR UPDATE OF s
+    `, [OFFICIAL_SCHOOL_YEARS]);
+    if (!missing.rowCount) {
+      await client.query('COMMIT');
+      return { recovered: 0, backupId: null };
+    }
+
+    const counts = await client.query(`SELECT
+      (SELECT count(*)::int FROM crescer_students) AS students_count,
+      (SELECT count(*)::int FROM crescer_student_memberships) AS memberships_count,
+      (SELECT count(*)::int FROM crescer_student_annual_enrollments) AS annual_enrollments_count,
+      (SELECT count(*)::int FROM crescer_academic_classes) AS classes_count,
+      (SELECT count(*)::int FROM crescer_agendas) AS agendas_count,
+      (SELECT count(*)::int FROM crescer_attendance_records) AS attendance_count`);
+    const snapshot = counts.rows[0];
+    const backup = await client.query(`INSERT INTO crescer_recovery_backups
+      (reason,created_at,students_count,memberships_count,annual_enrollments_count,classes_count,agendas_count,attendance_count)
+      VALUES ($1,$2,$3,$4,$5,$6,$7,$8) RETURNING id`, [
+      'Recuperacao automatica e segura de vinculos anuais ausentes', now,
+      snapshot.students_count, snapshot.memberships_count, snapshot.annual_enrollments_count,
+      snapshot.classes_count, snapshot.agendas_count, snapshot.attendance_count,
+    ]);
+    const backupId = Number(backup.rows[0].id);
+    const backupSources = [
+      ['crescer_students', 'crescer_students'],
+      ['crescer_academic_classes', 'crescer_academic_classes'],
+      ['crescer_student_memberships', 'crescer_student_memberships'],
+      ['crescer_student_annual_enrollments', 'crescer_student_annual_enrollments'],
+      ['crescer_student_change_history', 'crescer_student_change_history'],
+      ['crescer_attendance_records', 'crescer_attendance_records'],
+      ['crescer_agendas', 'crescer_agendas'],
+    ];
+    for (const [source, table] of backupSources) {
+      await client.query(`INSERT INTO crescer_recovery_backup_rows (backup_id,source_table,row_key,payload)
+        SELECT $1,$2,id::text,to_jsonb(source_row) FROM ${table} source_row`, [backupId, source]);
+    }
+
+    await client.query('UPDATE crescer_student_memberships SET is_current=FALSE,updated_at=$1 WHERE student_id=ANY($2::bigint[])', [now, missing.rows.map(row => row.student_id)]);
+    const inserted = await client.query(`WITH candidates AS (
+        SELECT item.student_id,item.class_id,item.school_year,row_number() OVER (ORDER BY item.student_id) AS position
+        FROM jsonb_to_recordset($1::jsonb) AS item(student_id bigint,class_id bigint,school_year integer)
+      ), base AS (
+        SELECT greatest(COALESCE(max(id),0)+1,1000000000) AS first_id FROM crescer_student_memberships
+      )
+      INSERT INTO crescer_student_memberships (id,student_id,class_id,school_year,is_current,created_at,updated_at)
+      SELECT base.first_id+candidates.position-1,candidates.student_id,candidates.class_id,candidates.school_year,TRUE,$2,$2
+      FROM candidates CROSS JOIN base
+      ON CONFLICT (student_id,school_year) DO NOTHING
+      RETURNING id,student_id,class_id,school_year`, [JSON.stringify(missing.rows), now]);
+
+    const newMemberships = inserted.rows;
+    if (newMemberships.length !== missing.rowCount) throw new Error(`Recuperacao incompleta: esperados ${missing.rowCount}, inseridos ${newMemberships.length}.`);
+    await client.query(`WITH candidates AS (
+        SELECT item.student_id,item.id AS membership_id,item.class_id,item.school_year,row_number() OVER (ORDER BY item.student_id) AS position
+        FROM jsonb_to_recordset($1::jsonb) AS item(id bigint,student_id bigint,class_id bigint,school_year integer)
+      ), base AS (
+        SELECT greatest(COALESCE(max(id),0)+1,1000000000) AS first_id FROM crescer_student_annual_enrollments
+      )
+      INSERT INTO crescer_student_annual_enrollments
+        (id,student_id,membership_id,class_id,school_year,enrollment_date,status,created_at,updated_at)
+      SELECT base.first_id+candidates.position-1,candidates.student_id,candidates.membership_id,candidates.class_id,
+             candidates.school_year,candidates.school_year::text||'-01-01','draft',$2,$2
+      FROM candidates CROSS JOIN base
+      ON CONFLICT (student_id,school_year) DO NOTHING`, [JSON.stringify(newMemberships), now]);
+    await client.query(`INSERT INTO crescer_student_change_history
+      (student_id,membership_id,action,actor_user_id,actor_name,before_data,after_data,created_at)
+      SELECT item.student_id,item.id,'recovered_membership',NULL,'Recuperacao segura EduClass',NULL,
+             jsonb_build_object('class_id',item.class_id,'school_year',item.school_year,'backup_id',$2),$3
+      FROM jsonb_to_recordset($1::jsonb) AS item(id bigint,student_id bigint,class_id bigint,school_year integer)`, [JSON.stringify(newMemberships), backupId, now]);
+    const remaining = await client.query(`SELECT count(*)::int AS total
+      FROM crescer_students s
+      JOIN crescer_academic_classes c ON c.id=s.current_class_id
+      LEFT JOIN crescer_student_memberships m ON m.student_id=s.id AND m.school_year=(c.payload->>'school_year')::integer
+      WHERE s.status='active' AND c.payload->>'school_year' ~ '^\\d{4}$'
+        AND (c.payload->>'school_year')::integer=ANY($1::int[]) AND m.id IS NULL`, [OFFICIAL_SCHOOL_YEARS]);
+    if (Number(remaining.rows[0].total) !== 0) throw new Error('Ainda existem alunos ativos sem vinculo anual depois da recuperacao.');
+    await client.query('COMMIT');
+    return { recovered: newMemberships.length, backupId };
+  } catch (error) {
+    await client.query('ROLLBACK');
+    throw error;
+  } finally {
+    client.release();
+  }
 }
 
 function json(res, status, data) {
@@ -740,6 +867,7 @@ async function syncUpstreamStudents(req, db) {
       await db.query(`INSERT INTO crescer_student_memberships (id,student_id,class_id,school_year,is_current,created_at,updated_at) VALUES ($1,$2,$3,$4,$5,$6,$6) ON CONFLICT (student_id,school_year) DO NOTHING`, [id, studentId, classId, year, Boolean(Number(row.is_current)), Number(row.membership_created_at || row.created_at) || now]);
     }
   }
+  await recoverMissingStudentLinks(db);
 }
 
 function studentOutput(row, context) {
