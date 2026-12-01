@@ -36,7 +36,7 @@ database.prepare(`INSERT INTO users (username,username_key,name,role,initials,pa
 database.prepare(`INSERT INTO sessions (user_id,token_hash,expires_at,created_at) VALUES (3,?,?,?)`).run(managerTokenHash, now + 86400000, now);
 database.prepare(`INSERT INTO classes (name,grade_level,shift,school_year,status,created_at,updated_at) VALUES ('Infantil V','Infantil V','Matutino',2026,'active',?,?)`).run(now, now);
 database.prepare(`INSERT INTO classes (name,grade_level,shift,school_year,status,created_at,updated_at) VALUES ('1º Ano','1º Ano','Matutino',2027,'active',?,?)`).run(now, now);
-database.prepare(`INSERT INTO students (registration,name,birth_date,guardian_name,guardian_phone,class_id,status,created_at,updated_at) VALUES ('NAD-001','Nadine','2021-03-10','Responsável','63999999999',1,'active',?,?)`).run(now, now);
+database.prepare(`INSERT INTO students (registration,name,birth_date,guardian_name,guardian_phone,guardian_email,address,class_id,status,created_at,updated_at) VALUES ('NAD-001','Nadine','2021-03-10','Responsável','63999999999','maria@example.com','Rua das Flores, 10',1,'active',?,?)`).run(now, now);
 database.prepare(`INSERT INTO student_class_history (student_id,class_id,school_year,grade_level_snapshot,class_name_snapshot,result_status,joined_at,created_at,updated_at) VALUES (1,1,2026,'Infantil V','Infantil V','active',?,?,?)`).run(now, now, now);
 database.prepare(`INSERT INTO attendance_records (attendance_date,class_id,student_id,school_year,scope_key,status,created_at,updated_at) VALUES ('2026-10-01',1,1,2026,'class','present',?,?)`).run(now, now);
 database.prepare(`INSERT INTO agenda_entries (agenda_date,class_id,subject,content,materials,status,school_year,created_at,updated_at) VALUES ('2026-10-01',1,'Linguagem','Atividade 2026','[]','Concluída',2026,?,?)`).run(now, now);
@@ -86,9 +86,8 @@ assert.equal(after.candidates.some(candidate => candidate.id === 1 && candidate.
 const class2028 = await api("/api/classes", { method: "POST", body: JSON.stringify({ name: "3º Ano", gradeLevel: "3º Ano", shift: "Matutino", schoolYear: 2028, teacherName: "" }) });
 const nadine2026Membership = database.prepare(`SELECT id FROM student_class_history WHERE student_id=1 AND school_year=2026`).get();
 const nadineEdit = await api("/api/students/1", { method: "PUT", body: JSON.stringify({
-  membershipId: nadine2026Membership.id, registration: "NAD-001", name: "Nadine Silva", birthDate: "2021-03-10", classId: 1,
-  motherName: "Maria Silva", fatherName: "João Silva", guardianName: "Maria Silva", guardianPhone: "63988887777",
-  guardianEmail: "maria@example.com", address: "Rua das Flores, 10", enrollmentNotes: "Dados conferidos pela Gestão", status: "active",
+  membershipId: nadine2026Membership.id, name: "Nadine Silva", classId: 1, schoolYear: 2026,
+  motherName: "Maria Silva", fatherName: "João Silva", guardianPhone: "63988887777", status: "active",
 }) });
 assert.equal(nadineEdit.ok, true);
 assert.equal(database.prepare(`SELECT COUNT(*) total FROM students WHERE id=1`).get().total, 1);
@@ -99,12 +98,13 @@ assert.equal(database.prepare(`SELECT COUNT(*) total FROM agenda_entries WHERE c
 assert.equal(database.prepare(`SELECT COUNT(*) total FROM enrollments WHERE student_id=1 AND school_year=2027`).get().total, 1);
 assert.equal(database.prepare(`SELECT COUNT(*) total FROM student_change_history WHERE student_id=1 AND action='updated'`).get().total, 1);
 const newStudent2028 = await api("/api/students", { method: "POST", body: JSON.stringify({
-  registration: "LIA-2028", name: "Lívia Nova", birthDate: "2019-02-15", classId: class2028.id, motherName: "Ana Nova",
-  guardianName: "Ana Nova", guardianPhone: "63977776666", guardianEmail: "ana@example.com", address: "Avenida Central, 20",
+  name: "Lívia Nova", classId: class2028.id, schoolYear: 2028, motherName: "Ana Nova", fatherName: "Paulo Nova",
+  guardianPhone: "63977776666",
 }) });
 assert.equal(database.prepare(`SELECT COUNT(*) total FROM students WHERE id=?`).get(newStudent2028.id).total, 1);
 assert.equal(database.prepare(`SELECT COUNT(*) total FROM student_class_history WHERE student_id=? AND school_year=2028`).get(newStudent2028.id).total, 1);
 assert.equal(database.prepare(`SELECT COUNT(*) total FROM enrollments WHERE student_id=? AND school_year=2028 AND status='draft'`).get(newStudent2028.id).total, 1);
+assert.equal(database.prepare(`SELECT guardian_email FROM students WHERE id=?`).get(newStudent2028.id).guardian_email, null);
 const nadineLink2028 = await api("/api/students", { method: "POST", body: JSON.stringify({ existingStudentId: 1, classId: class2028.id, enrollmentNotes: "Ingresso no 3º Ano em 2028" }) });
 assert.equal(nadineLink2028.linkedExisting, true);
 assert.equal(database.prepare(`SELECT COUNT(*) total FROM students WHERE registration='NAD-001'`).get().total, 1);
@@ -116,6 +116,22 @@ assert.equal(yearFolders.years.find(item => item.year === 2028).student_count, 2
 const students2028 = await api("/api/students?school_year=2028");
 assert.equal(students2028.students.length, 2);
 assert.equal(students2028.students.every(item => item.school_year === 2028), true);
+const class2029 = await api("/api/classes", { method: "POST", body: JSON.stringify({ name: "4º Ano", gradeLevel: "4º Ano", shift: "Matutino", schoolYear: 2029, teacherName: "" }) });
+const createBasicStudent = (name, classId, schoolYear, suffix) => api("/api/students", { method: "POST", body: JSON.stringify({
+  name, classId, schoolYear, motherName: `Mãe ${suffix}`, fatherName: `Pai ${suffix}`, guardianPhone: `6391000${suffix}`,
+}) });
+const student2026 = await createBasicStudent("Aluno Teste 2026", 1, 2026, "2026");
+const student2027 = await createBasicStudent("Aluno Teste 2027", 2, 2027, "2027");
+const student2029 = await createBasicStudent("Aluno Teste 2029", class2029.id, 2029, "2029");
+for (const [studentId, year, classId] of [[student2026.id,2026,1],[student2027.id,2027,2],[newStudent2028.id,2028,class2028.id],[student2029.id,2029,class2029.id]]) {
+  const saved = database.prepare(`SELECT s.mother_name,s.father_name,s.guardian_phone,s.guardian_email,h.school_year,h.class_id FROM students s JOIN student_class_history h ON h.student_id=s.id WHERE s.id=? AND h.school_year=?`).get(studentId, year);
+  assert.equal(saved.school_year, year);
+  assert.equal(saved.class_id, classId);
+  assert.ok(saved.mother_name && saved.father_name && saved.guardian_phone);
+  assert.equal(saved.guardian_email, null);
+}
+const frequency2029 = await api(`/api/attendance?date=2029-02-01&class_id=${class2029.id}`);
+assert.equal(frequency2029.records.some(item => item.student_id === student2029.id), true);
 const teacherStudentWrite = await requestApi("/api/students", { method: "POST", body: JSON.stringify({ registration: "NO", name: "Não autorizado", classId: class2028.id }) }, teacherToken);
 assert.equal(teacherStudentWrite.response.status, 403);
 const generalAgenda = await api("/api/agendas", { method: "POST", body: JSON.stringify({ date: "2026-11-01", classId: 1, subjectId: null, noAgenda: false, agenda: "", materials: [] }) });

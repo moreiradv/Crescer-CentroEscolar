@@ -326,12 +326,9 @@
       <div class="form-grid">
         <label class="full" id="existingStudentWrap">Aluno já cadastrado (opcional)<select id="studentExisting"><option value="">Cadastrar uma pessoa nova</option></select><small>Use esta opção para criar somente o vínculo de um novo ano, sem duplicar o aluno.</small></label>
         <label>Ano letivo<select id="studentYear" required></select></label><label>Turma / série<select id="studentClass" required><option value="">Selecione uma turma</option></select></label>
-        <label>Nome completo<input id="studentName" placeholder="Nome do aluno" required /></label>
-        <label>Data de nascimento<input id="studentBirthDate" type="date" /></label><label>Etapa de ensino<input id="studentStage" readonly placeholder="Automática pela turma" /></label>
-        <label>Nome da mãe<input id="studentMother" placeholder="Nome completo" /></label><label>Nome do pai<input id="studentFather" placeholder="Nome completo" /></label>
-        <label>Responsável principal<input id="studentGuardian" placeholder="Nome do responsável" /></label><label>Telefone de contato<input id="studentPhone" type="tel" placeholder="(00) 00000-0000" /></label>
-        <label>E-mail do responsável<input id="studentEmail" type="email" placeholder="responsavel@email.com" /></label><label class="full">Endereço<input id="studentAddress" placeholder="Rua, número, bairro e cidade" /></label>
-        <label class="full">Informações complementares<textarea id="studentEnrollmentNotes" placeholder="Observações e informações complementares"></textarea></label>
+        <label>Nome completo<input id="studentName" placeholder="Nome completo do aluno" required /></label><label>Etapa de ensino<input id="studentStage" readonly placeholder="Automática pela turma" /></label>
+        <label>Nome do pai<input id="studentFather" placeholder="Nome completo" required /></label><label>Nome da mãe<input id="studentMother" placeholder="Nome completo" required /></label>
+        <label class="full">Telefone para contato<input id="studentPhone" type="tel" placeholder="(00) 00000-0000" required /></label>
       </div>
       <p class="login-error hidden" id="studentFormError" role="alert"></p>
       <div class="modal-actions"><button class="danger-btn hidden" type="button" id="deleteStudentBtn">Excluir aluno</button><span class="action-spacer"></span><button class="secondary-btn" value="cancel">Cancelar</button><button class="primary-btn" type="submit" value="default" id="saveStudentBtn">Salvar aluno</button></div>
@@ -414,7 +411,7 @@
   </dialog>
 
   <div class="toast" id="toast"><span>✓</span><div><strong>Registro salvo</strong><p>As informações foram atualizadas.</p></div></div>
-  <script src="./app.js?v=20261130-sem-matricula1"></script>
+  <script src="./app.js?v=20261201-cadastro-aluno1"></script>
   <script src="./enrollments.js?v=20261130-sem-matricula1"></script>
   <script src="https://cdn.jsdelivr.net/npm/jspdf@2.5.2/dist/jspdf.umd.min.js"></script>
   <script src="https://cdn.jsdelivr.net/npm/docx@8.5.0/build/index.umd.js"></script>

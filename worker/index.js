@@ -1129,8 +1129,9 @@ async function handleApi(request, env, path) {
 
   if (path === "/api/students" && request.method === "POST") {
     const auth = await requireManager(request, db); if (auth.error) return auth.error;
-    const body = await readJson(request); const existingStudentId = Number(body.existingStudentId || 0); const name = String(body.name || "").trim(); const birthDate = String(body.birthDate || "").trim(); const guardianName = String(body.guardianName || "").trim(); const guardianPhone = String(body.guardianPhone || "").trim(); const classId = Number(body.classId); const now = Date.now();
+    const body = await readJson(request); const existingStudentId = Number(body.existingStudentId || 0); const name = String(body.name || "").trim(); const birthDate = String(body.birthDate || "").trim(); const motherName = String(body.motherName || "").trim(); const fatherName = String(body.fatherName || "").trim(); const guardianName = String(body.guardianName || motherName || fatherName).trim(); const guardianPhone = String(body.guardianPhone || "").trim(); const classId = Number(body.classId); const now = Date.now();
     if ((!existingStudentId && name.length < 3) || !Number.isInteger(classId) || classId < 1) return json({ error: "Informe nome e turma do aluno." }, 400);
+    if (!existingStudentId && (!motherName || !fatherName || !guardianPhone)) return json({ error: "Informe o nome do pai, o nome da mãe e o telefone para contato." }, 400);
     const klass = await db.prepare(`SELECT * FROM classes WHERE id = ? AND status = 'active'`).bind(classId).first(); if (!klass) return json({ error: "Selecione uma turma ativa." }, 400);
     if (!OFFICIAL_SCHOOL_YEARS.includes(Number(klass.school_year))) return json({ error: "O ano letivo deve ser 2026, 2027, 2028 ou 2029." }, 400);
     if (existingStudentId) {
@@ -1152,7 +1153,7 @@ async function handleApi(request, env, path) {
     try {
       const registration = `SYS-${now}-${randomHex(4)}`;
       const result = await db.prepare(`INSERT INTO students (registration, name, birth_date, mother_name, father_name, guardian_name, guardian_phone, guardian_email, address, enrollment_notes, class_id, status, created_by, updated_by, created_at, updated_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'active', ?, ?, ?, ?)`)
-        .bind(registration, name, birthDate || null, String(body.motherName || "").trim() || null, String(body.fatherName || "").trim() || null, guardianName || null, guardianPhone || null, String(body.guardianEmail || "").trim() || null, String(body.address || "").trim() || null, String(body.enrollmentNotes || "").trim() || null, classId, auth.user.id, auth.user.id, now, now).run();
+        .bind(registration, name, birthDate || null, motherName, fatherName, guardianName, guardianPhone, null, null, null, classId, auth.user.id, auth.user.id, now, now).run();
       const membershipResult = await db.prepare(`INSERT INTO student_class_history (student_id, class_id, school_year, grade_level_snapshot, class_name_snapshot, result_status, joined_at, promoted_by, created_at, updated_at) VALUES (?, ?, ?, ?, ?, 'active', ?, ?, ?, ?)`)
         .bind(result.meta.last_row_id, classId, klass.school_year, klass.grade_level, klass.name, now, auth.user.id, now, now).run();
       const saved = await db.prepare(`SELECT * FROM students WHERE id = ?`).bind(result.meta.last_row_id).first(); const membership = await db.prepare(`SELECT * FROM student_class_history WHERE id = ?`).bind(membershipResult.meta.last_row_id).first();
@@ -1168,8 +1169,9 @@ async function handleApi(request, env, path) {
   const studentMatch = path.match(/^\/api\/students\/(\d+)$/);
   if (studentMatch && request.method === "PUT") {
     const auth = await requireManager(request, db); if (auth.error) return auth.error;
-    const id = Number(studentMatch[1]); const body = await readJson(request); const name = String(body.name || "").trim(); const classId = Number(body.classId); const requestedMembershipId = Number(body.membershipId || 0);
+    const id = Number(studentMatch[1]); const body = await readJson(request); const name = String(body.name || "").trim(); const motherName = String(body.motherName || "").trim(); const fatherName = String(body.fatherName || "").trim(); const guardianPhone = String(body.guardianPhone || "").trim(); const guardianName = String(body.guardianName || motherName || fatherName).trim(); const classId = Number(body.classId); const requestedMembershipId = Number(body.membershipId || 0);
     if (name.length < 3 || !Number.isInteger(classId) || classId < 1) return json({ error: "Informe nome e turma do aluno." }, 400);
+    if (!motherName || !fatherName || !guardianPhone) return json({ error: "Informe o nome do pai, o nome da mãe e o telefone para contato." }, 400);
     const [existing, targetClass] = await Promise.all([
       db.prepare(`SELECT * FROM students WHERE id = ?`).bind(id).first(),
       db.prepare(`SELECT * FROM classes WHERE id = ? AND status = 'active'`).bind(classId).first(),
@@ -1189,11 +1191,11 @@ async function handleApi(request, env, path) {
       const before = studentSnapshot(existing, membership), now = Date.now();
       const latestOther = await db.prepare(`SELECT h.class_id, h.school_year FROM student_class_history h WHERE h.student_id = ? AND h.id != ? ORDER BY h.school_year DESC, h.id DESC LIMIT 1`).bind(id, membership.id).first();
       const currentClassId = Number(targetClass.school_year) >= Number(latestOther?.school_year || 0) ? classId : Number(latestOther.class_id);
-      const result = await db.prepare(`UPDATE students SET name = ?, birth_date = ?, mother_name = ?, father_name = ?, guardian_name = ?, guardian_phone = ?, guardian_email = ?, address = ?, enrollment_notes = ?, class_id = ?, status = ?, updated_by = ?, updated_at = ? WHERE id = ?`)
-        .bind(name, String(body.birthDate || "").trim() || null, String(body.motherName || "").trim() || null, String(body.fatherName || "").trim() || null, String(body.guardianName || "").trim() || null, String(body.guardianPhone || "").trim() || null, String(body.guardianEmail || "").trim() || null, String(body.address || "").trim() || null, String(body.enrollmentNotes || "").trim() || null, currentClassId, body.status === "inactive" ? "inactive" : "active", auth.user.id, now, id).run();
+      const result = await db.prepare(`UPDATE students SET name = ?, mother_name = ?, father_name = ?, guardian_name = ?, guardian_phone = ?, class_id = ?, status = ?, updated_by = ?, updated_at = ? WHERE id = ?`)
+        .bind(name, motherName, fatherName, guardianName, guardianPhone, currentClassId, body.status === "inactive" ? "inactive" : "active", auth.user.id, now, id).run();
       if (!result.meta.changes) return json({ error: "Aluno não encontrado." }, 404);
       await db.prepare(`UPDATE student_class_history SET class_id = ?, school_year = ?, grade_level_snapshot = ?, class_name_snapshot = ?, updated_at = ? WHERE id = ?`).bind(classId, targetClass.school_year, targetClass.grade_level, targetClass.name, now, membership.id).run();
-      await db.prepare(`UPDATE enrollments SET student_name = ?, birth_date = ?, guardian_name = ?, guardian_phone = ?, updated_by = ?, updated_at = ? WHERE student_id = ?`).bind(name, String(body.birthDate || "").trim(), String(body.guardianName || "").trim(), String(body.guardianPhone || "").trim(), auth.user.id, now, id).run();
+      await db.prepare(`UPDATE enrollments SET student_name = ?, guardian_name = ?, guardian_phone = ?, updated_by = ?, updated_at = ? WHERE student_id = ?`).bind(name, guardianName, guardianPhone, auth.user.id, now, id).run();
       const enrollment = await db.prepare(`SELECT id FROM enrollments WHERE student_id = ? AND school_year = ? AND status != 'cancelled' LIMIT 1`).bind(id, membership.school_year).first();
       const grade = await gradeForClass(db, targetClass, auth.user.id);
       if (enrollment && grade) await db.prepare(`UPDATE enrollments SET grade_id = ?, grade_name_snapshot = ?, class_id = ?, class_name_snapshot = ?, school_year = ?, notes = COALESCE(?, notes), updated_by = ?, updated_at = ? WHERE id = ?`).bind(grade.id, grade.name, classId, targetClass.name, targetClass.school_year, String(body.enrollmentNotes || "").trim() || null, auth.user.id, now, enrollment.id).run();

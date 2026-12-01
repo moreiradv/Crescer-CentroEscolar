@@ -853,8 +853,10 @@ async function handleStudents(req, res, path) {
   }
   if (!MANAGER_ROLES.has(user.role)) return json(res, 403, { error: 'Somente a Gestão Escolar pode alterar cadastros de alunos.' });
   if (path === '/api/students' && req.method === 'POST') {
-    const input = await body(req), classId = Number(input.classId), schoolYear = Number(input.schoolYear), klass = context.classes.find(item => Number(item.id) === classId && Number(item.school_year) === schoolYear);
-    if (!klass || !OFFICIAL_SCHOOL_YEARS.includes(schoolYear)) return json(res, 400, { error: 'Selecione uma turma e um ano letivo válidos.' });
+    const input = await body(req), classId = Number(input.classId), requestedYear = Number(input.schoolYear);
+    const klass = context.classes.find(item => Number(item.id) === classId && item.status !== 'inactive'), schoolYear = Number(klass?.school_year);
+    if (!klass || !Number.isInteger(schoolYear)) return json(res, 400, { error: 'Selecione uma turma ativa com ano letivo cadastrado.' });
+    if (requestedYear && requestedYear !== schoolYear) return json(res, 400, { error: `A turma selecionada pertence ao ano letivo ${schoolYear}. Atualize a seleção e tente novamente.` });
     const now = Date.now(), existingId = Number(input.existingStudentId);
     const client = await db.connect();
     try {
@@ -873,12 +875,12 @@ async function handleStudents(req, res, path) {
         await client.query('COMMIT');
         return json(res, 201, { ok: true, id: existingId, membershipId });
       }
-      const name = text(input.name, 500);
-      if (!name) throw Object.assign(new Error('Informe o nome do aluno.'), { status: 400 });
+      const name = text(input.name, 500), motherName = text(input.motherName, 500), fatherName = text(input.fatherName, 500), guardianPhone = text(input.guardianPhone, 120);
+      if (!name || !motherName || !fatherName || !guardianPhone) throw Object.assign(new Error('Informe o nome do aluno, o nome do pai, o nome da mãe e o telefone para contato.'), { status: 400 });
       const studentId = await nextLocalId(client, 'crescer_students'), membershipId = await nextLocalId(client, 'crescer_student_memberships');
       const internalStudentKey = `SYS-${studentId}`;
       await client.query(`INSERT INTO crescer_students (id,registration,name,birth_date,guardian_name,guardian_phone,mother_name,father_name,guardian_email,address,enrollment_notes,current_class_id,status,created_by,updated_by,created_at,updated_at)
-        VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,'active',$13,$13,$14,$14)`, [studentId, internalStudentKey, name, input.birthDate || null, text(input.guardianName,500), text(input.guardianPhone,120), text(input.motherName,500), text(input.fatherName,500), text(input.guardianEmail,500), text(input.address), text(input.enrollmentNotes), classId, Number(user.id), now]);
+        VALUES ($1,$2,$3,NULL,$4,$5,$6,$7,NULL,NULL,NULL,$8,'active',$9,$9,$10,$10)`, [studentId, internalStudentKey, name, motherName || fatherName, guardianPhone, motherName, fatherName, classId, Number(user.id), now]);
       await client.query('INSERT INTO crescer_student_memberships (id,student_id,class_id,school_year,is_current,created_at,updated_at) VALUES ($1,$2,$3,$4,TRUE,$5,$5)', [membershipId, studentId, classId, schoolYear, now]);
       await createAnnualEnrollment(client, studentId, membershipId, classId, schoolYear, now);
       await recordStudentHistory(client, studentId, membershipId, 'created', user, null, { name, class_id: classId, school_year: schoolYear });
@@ -895,16 +897,19 @@ async function handleStudents(req, res, path) {
     return json(res, 200, { ok: true });
   }
   if (req.method !== 'PUT') return null;
-  const input = await body(req), membershipId = Number(input.membershipId), classId = Number(input.classId), schoolYear = Number(input.schoolYear);
-  const klass = context.classes.find(item => Number(item.id) === classId && Number(item.school_year) === schoolYear);
-  if (!klass) return json(res, 400, { error: 'Selecione uma turma compatível com o ano letivo.' });
+  const input = await body(req), membershipId = Number(input.membershipId), classId = Number(input.classId), requestedYear = Number(input.schoolYear);
+  const klass = context.classes.find(item => Number(item.id) === classId && item.status !== 'inactive'), schoolYear = Number(klass?.school_year);
+  if (!klass || !Number.isInteger(schoolYear)) return json(res, 400, { error: 'Selecione uma turma ativa com ano letivo cadastrado.' });
+  if (requestedYear && requestedYear !== schoolYear) return json(res, 400, { error: `A turma selecionada pertence ao ano letivo ${schoolYear}. Atualize a seleção e tente novamente.` });
   const before = await db.query('SELECT s.*,m.class_id,m.school_year,m.id AS membership_id FROM crescer_students s JOIN crescer_student_memberships m ON m.student_id=s.id WHERE s.id=$1 AND m.id=$2', [studentId, membershipId]);
   if (!before.rowCount) return json(res, 404, { error: 'Aluno ou vínculo anual não encontrado.' });
   const now = Date.now();
   const client = await db.connect();
   try {
     await client.query('BEGIN');
-    await client.query(`UPDATE crescer_students SET name=$1,birth_date=$2,guardian_name=$3,guardian_phone=$4,mother_name=$5,father_name=$6,guardian_email=$7,address=$8,enrollment_notes=$9,updated_by=$10,updated_at=$11 WHERE id=$12`, [text(input.name,500), input.birthDate || null, text(input.guardianName,500), text(input.guardianPhone,120), text(input.motherName,500), text(input.fatherName,500), text(input.guardianEmail,500), text(input.address), text(input.enrollmentNotes), Number(user.id), now, studentId]);
+    const name = text(input.name,500), motherName = text(input.motherName,500), fatherName = text(input.fatherName,500), guardianPhone = text(input.guardianPhone,120);
+    if (!name || !motherName || !fatherName || !guardianPhone) throw Object.assign(new Error('Informe o nome do aluno, o nome do pai, o nome da mãe e o telefone para contato.'), { status: 400 });
+    await client.query(`UPDATE crescer_students SET name=$1,guardian_name=$2,guardian_phone=$3,mother_name=$4,father_name=$5,updated_by=$6,updated_at=$7 WHERE id=$8`, [name, motherName || fatherName, guardianPhone, motherName, fatherName, Number(user.id), now, studentId]);
     await client.query('UPDATE crescer_student_memberships SET class_id=$1,school_year=$2,updated_at=$3 WHERE id=$4 AND student_id=$5', [classId, schoolYear, now, membershipId, studentId]);
     const latest = await client.query('SELECT class_id FROM crescer_student_memberships WHERE student_id=$1 ORDER BY school_year DESC LIMIT 1', [studentId]);
     await client.query('UPDATE crescer_students SET current_class_id=$1 WHERE id=$2', [latest.rows[0]?.class_id || classId, studentId]);
