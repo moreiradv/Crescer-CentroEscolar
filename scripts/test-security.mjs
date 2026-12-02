@@ -1,7 +1,7 @@
 import assert from 'node:assert/strict';
 import { readFileSync } from 'node:fs';
 
-const config = JSON.parse(readFileSync(new URL('../vercel.json', import.meta.url)));
+const config = JSON.parse(readFileSync(new URL('../web/vercel.json', import.meta.url)));
 const api = readFileSync(new URL('../web/api/[...path].js', import.meta.url), 'utf8');
 const app = readFileSync(new URL('../web/app.js', import.meta.url), 'utf8');
 
