@@ -890,7 +890,7 @@ function withoutStudentRegistration(value) {
 }
 
 async function studentRows(db, context, filters = {}) {
-  const values = [], where = [`s.status <> 'inactive'`];
+  const values = [], where = filters.includeInactive ? ['TRUE'] : [`s.status <> 'inactive'`];
   if (filters.year) { values.push(Number(filters.year)); where.push(`m.school_year=$${values.length}`); }
   if (filters.classId) { values.push(Number(filters.classId)); where.push(`m.class_id=$${values.length}`); }
   const result = await db.query(`SELECT s.*,m.id AS membership_id,m.class_id,m.school_year,m.is_current,m.created_at AS membership_created_at
@@ -974,8 +974,9 @@ async function handleStudents(req, res, path) {
   }
   const historyMatch = path.match(/^\/api\/students\/(\d+)\/history$/);
   if (historyMatch && req.method === 'GET') {
+    if (!MANAGER_ROLES.has(user.role)) return json(res, 403, { error: 'Somente a Gestão Escolar pode consultar o histórico completo do aluno.' });
     const studentId = Number(historyMatch[1]);
-    let academic = await studentRows(db, context, {}); academic = academic.filter(item => item.id === studentId);
+    let academic = await studentRows(db, context, { includeInactive: true }); academic = academic.filter(item => item.id === studentId);
     const changes = await db.query('SELECT id,action,actor_user_id,actor_name,before_data,after_data,created_at FROM crescer_student_change_history WHERE student_id=$1 ORDER BY created_at DESC,id DESC', [studentId]);
     return json(res, 200, { history: academic, changes: withoutStudentRegistration(changes.rows) });
   }
@@ -1021,9 +1022,17 @@ async function handleStudents(req, res, path) {
   if (!match) return null;
   const studentId = Number(match[1]);
   if (req.method === 'DELETE') {
-    await db.query("UPDATE crescer_students SET status='inactive',updated_by=$1,updated_at=$2 WHERE id=$3", [Number(user.id), Date.now(), studentId]);
-    await recordStudentHistory(db, studentId, null, 'inactivated', user, null, { status: 'inactive' });
-    return json(res, 200, { ok: true });
+    const client = await db.connect(), now = Date.now();
+    try {
+      await client.query('BEGIN');
+      const current = await client.query('SELECT id,name,status,current_class_id FROM crescer_students WHERE id=$1 FOR UPDATE', [studentId]);
+      if (!current.rowCount) throw Object.assign(new Error('Aluno não encontrado.'), { status: 404 });
+      if (current.rows[0].status === 'inactive') { await client.query('COMMIT'); return json(res, 200, { ok: true, inactivated: true, alreadyInactive: true, id: studentId }); }
+      await client.query("UPDATE crescer_students SET status='inactive',updated_by=$1,updated_at=$2 WHERE id=$3", [Number(user.id), now, studentId]);
+      await recordStudentHistory(client, studentId, null, 'inactivated', user, current.rows[0], { status: 'inactive', preserved_history: true });
+      await client.query('COMMIT');
+      return json(res, 200, { ok: true, inactivated: true, id: studentId });
+    } catch (error) { await client.query('ROLLBACK'); throw error; } finally { client.release(); }
   }
   if (req.method !== 'PUT') return null;
   const input = await body(req), membershipId = Number(input.membershipId), classId = Number(input.classId);

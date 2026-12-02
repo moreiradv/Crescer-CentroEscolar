@@ -9,7 +9,7 @@
   <link rel="preconnect" href="https://fonts.googleapis.com" />
   <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin />
   <link href="https://fonts.googleapis.com/css2?family=DM+Sans:wght@400;500;600;700&family=Manrope:wght@600;700;800&display=swap" rel="stylesheet" />
-  <link rel="stylesheet" href="./styles.css?v=20261201-students2" />
+  <link rel="stylesheet" href="./styles.css?v=20261201-progressao-alunos2" />
 </head>
 <body>
   <div class="login-screen" id="loginScreen">
@@ -163,6 +163,16 @@
 
       <div class="page" id="page-progressao">
         <section class="page-head"><div><p class="eyebrow">Continuidade escolar</p><h1>Progressão escolar por turma</h1><p>Confira todos os alunos e transfira a turma completa em uma única operação segura.</p></div><div class="head-actions"><button class="secondary-btn" id="openProgressionRules">⚙ Configurar séries</button></div></section>
+        <section class="panel progression-planner" id="progressionPlanner" data-manager-only>
+          <div class="table-head"><div><h2>Preparar progressão</h2><p>Escolha separadamente o ano letivo e a turma de origem e destino.</p></div><span class="live-badge">Histórico preservado</span></div>
+          <div class="progression-planner-grid">
+            <label>Ano atual<select id="progressionSourceYear"><option value="">Selecione o ano atual</option><option value="2026">2026</option><option value="2027">2027</option><option value="2028">2028</option><option value="2029">2029</option></select></label>
+            <label>Turma de origem<select id="progressionSourceClass" disabled><option value="">Selecione a turma de origem</option></select></label>
+            <label>Ano de destino<select id="progressionTargetYear"><option value="">Selecione o ano de destino</option><option value="2026">2026</option><option value="2027">2027</option><option value="2028">2028</option><option value="2029">2029</option></select></label>
+            <label>Turma de destino<select id="progressionTargetClass" disabled><option value="">Selecione a turma de destino</option></select></label>
+          </div>
+          <div class="progression-selection-summary" id="progressionSelectionSummary">Selecione o ano atual e a turma de origem para conferir os alunos.</div>
+        </section>
         <section class="panel progression-panel" id="progressionPanel" data-manager-only><div class="table-head"><div><h2>Turmas preparadas para progressão</h2><p>O cadastro do aluno é único; cada ano recebe um novo vínculo e o histórico anterior permanece intacto.</p></div><span class="live-badge">Operação transacional</span></div><div class="progression-list" id="progressionList"><p class="empty-state">Carregando progressões...</p></div></section>
       </div>
 
@@ -411,7 +421,7 @@
   </dialog>
 
   <div class="toast" id="toast"><span>✓</span><div><strong>Registro salvo</strong><p>As informações foram atualizadas.</p></div></div>
-  <script src="./app.js?v=20261201-students2"></script>
+  <script src="./app.js?v=20261201-progressao-alunos2"></script>
   <script src="./enrollments.js?v=20261130-sem-matricula1"></script>
   <script src="https://cdn.jsdelivr.net/npm/jspdf@2.5.2/dist/jspdf.umd.min.js"></script>
   <script src="https://cdn.jsdelivr.net/npm/docx@8.5.0/build/index.umd.js"></script>
@@ -419,7 +429,7 @@
   <script src="https://cdn.jsdelivr.net/npm/pptxgenjs@3.12.0/dist/pptxgen.bundle.js"></script>
   <script src="./library.js?v=20261103-vercel-api-routes"></script>
   <script src="./reports.js?v=20261130-relatorios-personalizados1"></script>
-  <script src="./progressions.js?v=20261130-progressao-turma1"></script>
+  <script src="./progressions.js?v=20261201-progressao-alunos2"></script>
   <script src="./agenda-status.js?v=20261103-agenda-flexible"></script>
   <script src="./help.js?v=20261116-permissoes"></script>
 </body>
