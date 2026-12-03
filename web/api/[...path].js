@@ -344,6 +344,9 @@ async function copyTable(sourceClient, targetClient, table) {
     WHERE table_schema='public' AND table_name=$1 ORDER BY ordinal_position`, [table]);
   const columns = columnsResult.rows.map(row => row.column_name);
   if (!columns.length) throw new Error(`Tabela de origem ausente: ${table}.`);
+  const targetColumnsResult = await targetClient.query(`SELECT column_name,udt_name FROM information_schema.columns
+    WHERE table_schema='public' AND table_name=$1`, [table]);
+  const targetTypes = new Map(targetColumnsResult.rows.map(row => [row.column_name, row.udt_name]));
   const quotedTable = sqlIdentifier(table);
   const quotedColumns = columns.map(sqlIdentifier).join(',');
   const sourceRows = await sourceClient.query(`SELECT ${quotedColumns} FROM ${quotedTable}`);
@@ -352,7 +355,9 @@ async function copyTable(sourceClient, targetClient, table) {
     const chunk = sourceRows.rows.slice(offset, offset + chunkSize);
     const values = [];
     const tuples = chunk.map(row => `(${columns.map(column => {
-      values.push(row[column]);
+      const value = row[column];
+      const targetType = targetTypes.get(column);
+      values.push(value !== null && value !== undefined && ['json', 'jsonb'].includes(targetType) ? JSON.stringify(value) : value);
       return `$${values.length}`;
     }).join(',')})`);
     await targetClient.query(`INSERT INTO ${quotedTable} (${quotedColumns}) VALUES ${tuples.join(',')}`, values);
