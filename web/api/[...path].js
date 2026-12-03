@@ -28,6 +28,8 @@ let studentIntegrityPromise;
 let studentIntegrityDatabase;
 let migrationPromise;
 let activeDatabaseProvider = 'unconfigured';
+let migrationStage = 'idle';
+let lastMigrationError = null;
 
 function legacyDatabase() {
   const connectionString = process.env.DATABASE_URL_POOLED || process.env.DATABASE_URL;
@@ -369,11 +371,14 @@ async function synchronizeSequences(targetClient) {
 }
 
 async function migrateLegacyDatabaseToNeon(legacy, target) {
+  migrationStage = 'preparing-source-schema';
   await ensureSchemaObjects(legacy);
+  migrationStage = 'preparing-target-schema';
   await ensureSchemaObjects(target);
   const sourceClient = await legacy.connect();
   const targetClient = await target.connect();
   try {
+    migrationStage = 'opening-snapshot';
     await sourceClient.query('BEGIN ISOLATION LEVEL REPEATABLE READ READ ONLY');
     await targetClient.query('BEGIN');
     await targetClient.query('SELECT pg_advisory_xact_lock($1)', [2026120201]);
@@ -381,10 +386,14 @@ async function migrateLegacyDatabaseToNeon(legacy, target) {
     if (completed.rowCount) {
       await targetClient.query('COMMIT');
       await sourceClient.query('COMMIT');
+      migrationStage = 'complete';
+      lastMigrationError = null;
       return completed.rows[0].summary;
     }
 
+    migrationStage = 'reading-source-signatures';
     const sourceSignatures = await databaseSignatures(sourceClient);
+    migrationStage = 'reading-target-signatures';
     const targetSignatures = await databaseSignatures(targetClient);
     const targetRows = Object.values(targetSignatures).reduce((total, item) => total + item.count, 0);
     if (targetRows > 0) {
@@ -392,10 +401,15 @@ async function migrateLegacyDatabaseToNeon(legacy, target) {
         throw new Error('O banco Neon contém dados diferentes; a migração automática foi interrompida para evitar sobrescrita.');
       }
     } else {
-      for (const table of MIGRATION_TABLES) await copyTable(sourceClient, targetClient, table);
+      for (const table of MIGRATION_TABLES) {
+        migrationStage = `copying-${table}`;
+        await copyTable(sourceClient, targetClient, table);
+      }
+      migrationStage = 'synchronizing-sequences';
       await synchronizeSequences(targetClient);
     }
 
+    migrationStage = 'verifying-copy';
     const verifiedSignatures = await databaseSignatures(targetClient);
     if (!equalSignatures(sourceSignatures, verifiedSignatures)) {
       throw new Error('A validação da cópia para o Neon encontrou divergência de registros.');
@@ -410,6 +424,8 @@ async function migrateLegacyDatabaseToNeon(legacy, target) {
       ['initial-neon-import-v1', 'prisma-postgres', 'neon-postgres', JSON.stringify(summary), Date.now()]);
     await targetClient.query('COMMIT');
     await sourceClient.query('COMMIT');
+    migrationStage = 'complete';
+    lastMigrationError = null;
     return summary;
   } catch (error) {
     await Promise.allSettled([targetClient.query('ROLLBACK'), sourceClient.query('ROLLBACK')]);
@@ -435,6 +451,11 @@ async function activeDatabase() {
       activeDatabaseProvider = 'neon';
       return target;
     } catch (error) {
+      lastMigrationError = {
+        stage: migrationStage,
+        code: String(error?.code || 'MIGRATION_ERROR').slice(0, 40),
+        type: String(error?.constructor?.name || 'Error').slice(0, 40),
+      };
       console.error('Falha segura na migração para o Neon; mantendo banco anterior.', error);
       activeDatabaseProvider = 'legacy-fallback';
       return legacy;
@@ -450,6 +471,10 @@ async function activeDatabase() {
 
 export function databaseProvider() {
   return activeDatabaseProvider;
+}
+
+export function databaseMigrationStatus() {
+  return activeDatabaseProvider === 'legacy-fallback' ? lastMigrationError : { stage: migrationStage };
 }
 
 export async function ensureSchema() {
