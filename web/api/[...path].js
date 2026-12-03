@@ -366,6 +366,9 @@ async function copyTable(sourceClient, targetClient, table) {
 
 async function synchronizeSequences(targetClient) {
   for (const table of MIGRATION_TABLES) {
+    const idColumn = await targetClient.query(`SELECT 1 FROM information_schema.columns
+      WHERE table_schema='public' AND table_name=$1 AND column_name='id'`, [table]);
+    if (!idColumn.rowCount) continue;
     const sequence = await targetClient.query("SELECT pg_get_serial_sequence($1,'id') AS sequence_name", [table]);
     const sequenceName = sequence.rows[0]?.sequence_name;
     if (!sequenceName) continue;
