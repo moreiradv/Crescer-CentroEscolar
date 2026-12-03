@@ -20,21 +20,31 @@ const MANAGER_ONLY_ROUTES = [
   /^\/api\/students\/\d+\/promote$/,
 ];
 
-let pool;
+let legacyPool;
+let neonPool;
 let schemaPromise;
+let schemaDatabase;
 let studentIntegrityPromise;
+let studentIntegrityDatabase;
+let migrationPromise;
+let activeDatabaseProvider = 'unconfigured';
 
-function database() {
+function legacyDatabase() {
   const connectionString = process.env.DATABASE_URL_POOLED || process.env.DATABASE_URL;
   if (!connectionString) return null;
-  if (!pool) pool = new Pool({ connectionString, max: 3, idleTimeoutMillis: 20000 });
-  return pool;
+  if (!legacyPool) legacyPool = new Pool({ connectionString, max: 3, idleTimeoutMillis: 20000 });
+  return legacyPool;
 }
 
-export async function ensureSchema() {
-  const db = database();
-  if (!db) throw Object.assign(new Error('Banco persistente da Vercel ainda não está conectado.'), { status: 503 });
-  if (!schemaPromise) schemaPromise = db.query(`
+function neonDatabase() {
+  const connectionString = process.env.NEON_DATABASE_URL;
+  if (!connectionString) return null;
+  if (!neonPool) neonPool = new Pool({ connectionString, max: 3, idleTimeoutMillis: 20000 });
+  return neonPool;
+}
+
+async function ensureSchemaObjects(db) {
+  return db.query(`
     CREATE TABLE IF NOT EXISTS crescer_library_books (
       id BIGSERIAL PRIMARY KEY,
       accession_code TEXT NOT NULL UNIQUE,
@@ -273,8 +283,190 @@ export async function ensureSchema() {
       payload JSONB NOT NULL,
       PRIMARY KEY (backup_id,source_table,row_key)
     );
-  `).catch(error => { schemaPromise = null; throw error; });
+    CREATE TABLE IF NOT EXISTS crescer_database_migrations (
+      migration_key TEXT PRIMARY KEY,
+      source_name TEXT NOT NULL,
+      target_name TEXT NOT NULL,
+      summary JSONB NOT NULL,
+      created_at BIGINT NOT NULL
+    );
+  `);
+}
+
+const MIGRATION_TABLES = [
+  'crescer_library_books',
+  'crescer_agendas',
+  'crescer_agenda_history',
+  'crescer_agenda_tombstones',
+  'crescer_agenda_upstream_overrides',
+  'crescer_teacher_assignment_details',
+  'crescer_academic_classes',
+  'crescer_academic_subjects',
+  'crescer_teacher_access_assignments',
+  'crescer_attendance_records',
+  'crescer_students',
+  'crescer_student_memberships',
+  'crescer_student_change_history',
+  'crescer_student_annual_enrollments',
+  'crescer_progression_batches',
+  'crescer_progression_batch_items',
+  'crescer_enrollment_snapshots',
+  'crescer_recovery_backups',
+  'crescer_recovery_backup_rows',
+];
+
+function sqlIdentifier(value) {
+  return `"${String(value).replace(/"/g, '""')}"`;
+}
+
+async function tableSignature(client, table) {
+  const quotedTable = sqlIdentifier(table);
+  const result = await client.query(`SELECT count(*)::int AS row_count,
+    md5(COALESCE(string_agg(row_hash,'' ORDER BY row_hash),'')) AS checksum
+    FROM (SELECT md5(to_jsonb(source_row)::text) AS row_hash FROM ${quotedTable} source_row) rows`);
+  return { count: Number(result.rows[0]?.row_count || 0), checksum: String(result.rows[0]?.checksum || '') };
+}
+
+async function databaseSignatures(client) {
+  const signatures = {};
+  for (const table of MIGRATION_TABLES) signatures[table] = await tableSignature(client, table);
+  return signatures;
+}
+
+function equalSignatures(source, target) {
+  return MIGRATION_TABLES.every(table => source[table]?.count === target[table]?.count && source[table]?.checksum === target[table]?.checksum);
+}
+
+async function copyTable(sourceClient, targetClient, table) {
+  const columnsResult = await sourceClient.query(`SELECT column_name FROM information_schema.columns
+    WHERE table_schema='public' AND table_name=$1 ORDER BY ordinal_position`, [table]);
+  const columns = columnsResult.rows.map(row => row.column_name);
+  if (!columns.length) throw new Error(`Tabela de origem ausente: ${table}.`);
+  const quotedTable = sqlIdentifier(table);
+  const quotedColumns = columns.map(sqlIdentifier).join(',');
+  const sourceRows = await sourceClient.query(`SELECT ${quotedColumns} FROM ${quotedTable}`);
+  const chunkSize = Math.max(1, Math.min(200, Math.floor(60000 / columns.length)));
+  for (let offset = 0; offset < sourceRows.rows.length; offset += chunkSize) {
+    const chunk = sourceRows.rows.slice(offset, offset + chunkSize);
+    const values = [];
+    const tuples = chunk.map(row => `(${columns.map(column => {
+      values.push(row[column]);
+      return `$${values.length}`;
+    }).join(',')})`);
+    await targetClient.query(`INSERT INTO ${quotedTable} (${quotedColumns}) VALUES ${tuples.join(',')}`, values);
+  }
+}
+
+async function synchronizeSequences(targetClient) {
+  for (const table of MIGRATION_TABLES) {
+    const sequence = await targetClient.query("SELECT pg_get_serial_sequence($1,'id') AS sequence_name", [table]);
+    const sequenceName = sequence.rows[0]?.sequence_name;
+    if (!sequenceName) continue;
+    const maximum = await targetClient.query(`SELECT max(id)::bigint AS maximum FROM ${sqlIdentifier(table)}`);
+    const value = maximum.rows[0]?.maximum;
+    await targetClient.query('SELECT setval($1::regclass,$2::bigint,$3::boolean)', [sequenceName, value || 1, Boolean(value)]);
+  }
+}
+
+async function migrateLegacyDatabaseToNeon(legacy, target) {
+  await ensureSchemaObjects(legacy);
+  await ensureSchemaObjects(target);
+  const sourceClient = await legacy.connect();
+  const targetClient = await target.connect();
+  try {
+    await sourceClient.query('BEGIN ISOLATION LEVEL REPEATABLE READ READ ONLY');
+    await targetClient.query('BEGIN');
+    await targetClient.query('SELECT pg_advisory_xact_lock($1)', [2026120201]);
+    const completed = await targetClient.query("SELECT summary FROM crescer_database_migrations WHERE migration_key='initial-neon-import-v1'");
+    if (completed.rowCount) {
+      await targetClient.query('COMMIT');
+      await sourceClient.query('COMMIT');
+      return completed.rows[0].summary;
+    }
+
+    const sourceSignatures = await databaseSignatures(sourceClient);
+    const targetSignatures = await databaseSignatures(targetClient);
+    const targetRows = Object.values(targetSignatures).reduce((total, item) => total + item.count, 0);
+    if (targetRows > 0) {
+      if (!equalSignatures(sourceSignatures, targetSignatures)) {
+        throw new Error('O banco Neon contém dados diferentes; a migração automática foi interrompida para evitar sobrescrita.');
+      }
+    } else {
+      for (const table of MIGRATION_TABLES) await copyTable(sourceClient, targetClient, table);
+      await synchronizeSequences(targetClient);
+    }
+
+    const verifiedSignatures = await databaseSignatures(targetClient);
+    if (!equalSignatures(sourceSignatures, verifiedSignatures)) {
+      throw new Error('A validação da cópia para o Neon encontrou divergência de registros.');
+    }
+    const summary = {
+      tables: MIGRATION_TABLES.length,
+      rows: Object.values(verifiedSignatures).reduce((total, item) => total + item.count, 0),
+      verified: true,
+    };
+    await targetClient.query(`INSERT INTO crescer_database_migrations
+      (migration_key,source_name,target_name,summary,created_at) VALUES ($1,$2,$3,$4::jsonb,$5)`,
+      ['initial-neon-import-v1', 'prisma-postgres', 'neon-postgres', JSON.stringify(summary), Date.now()]);
+    await targetClient.query('COMMIT');
+    await sourceClient.query('COMMIT');
+    return summary;
+  } catch (error) {
+    await Promise.allSettled([targetClient.query('ROLLBACK'), sourceClient.query('ROLLBACK')]);
+    throw error;
+  } finally {
+    targetClient.release();
+    sourceClient.release();
+  }
+}
+
+async function activeDatabase() {
+  const legacy = legacyDatabase();
+  const target = neonDatabase();
+  if (target && legacy) {
+    if (!migrationPromise) {
+      migrationPromise = migrateLegacyDatabaseToNeon(legacy, target).catch(error => {
+        migrationPromise = null;
+        throw error;
+      });
+    }
+    try {
+      await migrationPromise;
+      activeDatabaseProvider = 'neon';
+      return target;
+    } catch (error) {
+      console.error('Falha segura na migração para o Neon; mantendo banco anterior.', error);
+      activeDatabaseProvider = 'legacy-fallback';
+      return legacy;
+    }
+  }
+  if (target) {
+    activeDatabaseProvider = 'neon';
+    return target;
+  }
+  activeDatabaseProvider = legacy ? 'legacy' : 'unconfigured';
+  return legacy;
+}
+
+export function databaseProvider() {
+  return activeDatabaseProvider;
+}
+
+export async function ensureSchema() {
+  const db = await activeDatabase();
+  if (!db) throw Object.assign(new Error('Banco persistente da Vercel ainda não está conectado.'), { status: 503 });
+  if (schemaDatabase !== db) {
+    schemaDatabase = db;
+    schemaPromise = null;
+    studentIntegrityPromise = null;
+    studentIntegrityDatabase = null;
+  }
+  if (!schemaPromise) schemaPromise = ensureSchemaObjects(db).catch(error => { schemaPromise = null; throw error; });
   await schemaPromise;
+  if (studentIntegrityDatabase !== db) {
+    studentIntegrityDatabase = db;
+    studentIntegrityPromise = null;
+  }
   if (!studentIntegrityPromise) {
     studentIntegrityPromise = recoverMissingStudentLinks(db).finally(() => { studentIntegrityPromise = null; });
   }
