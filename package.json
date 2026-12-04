@@ -15,6 +15,7 @@
     "test:student-form": "node scripts/test-student-form.mjs",
     "test:student-recovery": "node scripts/test-student-link-recovery.mjs",
     "test:student-progression-management": "node scripts/test-student-progression-management.mjs",
+    "test:database-selection": "node scripts/test-database-selection.mjs",
     "test:security": "node scripts/test-security.mjs"
   }
 }

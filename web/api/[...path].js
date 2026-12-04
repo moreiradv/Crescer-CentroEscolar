@@ -444,9 +444,40 @@ async function migrateLegacyDatabaseToNeon(legacy, target) {
   }
 }
 
+async function completedNeonMigration(target) {
+  try {
+    const completed = await target.query("SELECT summary FROM crescer_database_migrations WHERE migration_key='initial-neon-import-v1'");
+    return completed.rowCount ? completed.rows[0].summary : null;
+  } catch (error) {
+    if (error?.code === '42P01') return null;
+    throw error;
+  }
+}
+
 async function activeDatabase() {
   const legacy = legacyDatabase();
   const target = neonDatabase();
+  if (target) {
+    try {
+      const completed = await completedNeonMigration(target);
+      if (completed) {
+        migrationStage = 'complete';
+        lastMigrationError = null;
+        activeDatabaseProvider = 'neon';
+        return target;
+      }
+    } catch (error) {
+      lastMigrationError = {
+        stage: 'checking-neon',
+        code: String(error?.code || 'NEON_UNAVAILABLE').slice(0, 40),
+        type: String(error?.constructor?.name || 'Error').slice(0, 40),
+      };
+      if (!legacy) throw error;
+      console.error('Neon temporariamente indisponível; tentando o banco anterior.', error);
+      activeDatabaseProvider = 'legacy-fallback';
+      return legacy;
+    }
+  }
   if (target && legacy) {
     if (!migrationPromise) {
       migrationPromise = migrateLegacyDatabaseToNeon(legacy, target).catch(error => {
