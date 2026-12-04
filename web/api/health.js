@@ -10,6 +10,13 @@ export default async function handler(_req, res) {
   } catch (error) {
     console.error(error);
     res.status(503).setHeader('cache-control', 'no-store');
-    return res.json({ ok: false, database: 'unavailable' });
+    return res.json({
+      ok: false,
+      database: 'unavailable',
+      provider: databaseProvider(),
+      migration: databaseMigrationStatus(),
+      errorCode: String(error?.code || 'HEALTH_CHECK_FAILED').slice(0, 40),
+      errorType: String(error?.constructor?.name || 'Error').slice(0, 40),
+    });
   }
 }
