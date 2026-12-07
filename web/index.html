@@ -9,7 +9,7 @@
   <link rel="preconnect" href="https://fonts.googleapis.com" />
   <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin />
   <link href="https://fonts.googleapis.com/css2?family=DM+Sans:wght@400;500;600;700&family=Manrope:wght@600;700;800&display=swap" rel="stylesheet" />
-  <link rel="stylesheet" href="./styles.css?v=20261207-premium2" />
+  <link rel="stylesheet" href="./styles.css?v=20261207-frequency-fix" />
 </head>
 <body>
   <div class="login-screen" id="loginScreen">
@@ -149,7 +149,7 @@
 
       <div class="page" id="page-frequencia">
         <section class="page-head"><div><p class="eyebrow">Presença dos alunos</p><h1>Frequência</h1><p>Registre e acompanhe a presença de cada turma.</p></div><div class="head-actions"><button class="context-help-btn" data-help-topic="frequência">? Como usar</button><button class="primary-btn" id="saveAttendance">✓ Salvar frequência</button></div></section>
-        <section class="frequency-toolbar panel"><div><label>Data<input type="date" id="attendanceDate" /></label><label>Turma<select id="attendanceClass"><option value="">Selecione uma turma</option></select></label><div class="attendance-key"><span><i class="present"></i>Presente</span><span><i class="late"></i>Atrasado</span><span><i class="justified"></i>Justificado</span><span><i class="absent"></i>Não presente</span></div></section>
+        <section class="frequency-toolbar panel"><label>Data<input type="date" id="attendanceDate" /></label><label>Turma<select id="attendanceClass"><option value="">Selecione uma turma</option></select></label><div class="attendance-key" aria-label="Legenda dos status"><span><i class="present"></i><b>Presente</b></span><span><i class="late"></i><b>Atrasado</b></span><span><i class="justified"></i><b>Justificado</b></span><span><i class="absent"></i><b>Não presente</b></span></div></section>
         <section class="attendance-summary-row"><article><span class="legend-dot present"></span><div><small>Presentes</small><strong id="sumPresent">0</strong></div></article><article><span class="legend-dot late"></span><div><small>Atrasados</small><strong id="sumLate">0</strong></div></article><article><span class="legend-dot justified"></span><div><small>Justificados</small><strong id="sumJustified">0</strong></div></article><article><span class="legend-dot absent"></span><div><small>Não presentes</small><strong id="sumAbsent">0</strong></div></article><article class="percent"><small>Frequência da turma</small><strong id="sumPercent">0%</strong><div class="progress"><i id="sumBar" style="width:0%"></i></div></article></section>
         <section class="panel attendance-table-panel"><div class="table-head"><div><h2 id="attendanceClassTitle">Selecione uma turma</h2><p id="attendanceClassMeta">Os alunos cadastrados aparecerão aqui automaticamente.</p></div><div class="bulk-actions"><span>Marcar todos como</span><button data-bulk="present">Presentes</button></div></div><div class="student-list" id="studentList"><p class="empty-state">Cadastre uma turma e seus alunos para lançar a frequência.</p></div></section>
       </div>
