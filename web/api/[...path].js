@@ -705,6 +705,15 @@ async function upstream(req, path, options = {}) {
   return { status: response.status, data, contentType: response.headers.get('content-type') || 'application/json; charset=utf-8' };
 }
 
+async function safeUpstream(req, path, options = {}) {
+  try {
+    return await upstream(req, path, options);
+  } catch (error) {
+    console.warn(`EduClass upstream indisponível para ${path}:`, error?.message || error);
+    return { status: 503, data: { classes: [], subjects: [], users: [], error: 'Fonte legada indisponível.' }, contentType: 'application/json; charset=utf-8' };
+  }
+}
+
 async function proxy(req, res, path) {
   let outgoingBody;
   if (!['GET', 'HEAD'].includes(req.method)) outgoingBody = await body(req);
@@ -877,8 +886,8 @@ async function requireUser(req, roles) {
 
 async function academicContext(req) {
   const [classResponse, configResponse] = await Promise.all([
-    upstream(req, '/api/classes', { method: 'GET', copyQuery: false }),
-    upstream(req, '/api/academic-config', { method: 'GET', copyQuery: false }),
+    safeUpstream(req, '/api/classes', { method: 'GET', copyQuery: false }),
+    safeUpstream(req, '/api/academic-config', { method: 'GET', copyQuery: false }),
   ]);
   const db = await ensureSchema(), now = Date.now();
   for (const item of classResponse.status === 200 ? classResponse.data.classes || [] : []) if (Number(item.id)) await db.query(`INSERT INTO crescer_academic_classes (id,payload,updated_at) VALUES ($1,$2::jsonb,$3) ON CONFLICT (id) DO UPDATE SET payload=EXCLUDED.payload,updated_at=EXCLUDED.updated_at`, [Number(item.id), JSON.stringify(item), now]);
